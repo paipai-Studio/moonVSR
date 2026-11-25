@@ -157,6 +157,7 @@ tools/raw_matrix.sh               # FR-03 原始帧序列输入（YUV/RGB）
 tools/audio_matrix.sh             # FR-04 音轨透传/选择/音画同步
 tools/range_matrix.sh             # FR-05 指定时间区间/帧范围（起止帧误差 0）
 tools/hdr_matrix.sh               # FR-06 HDR10/HLG 元数据识别与保留（明确提示）
+tools/scale_matrix.sh             # FR-10 x2/x4 超分倍率与输出尺寸关系
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -356,6 +357,25 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 --end 0.5
 | H05 | HDR 输入无 libx265 → 明确拒绝 | PASS |
 
 实测 **FR-06：5/5 通过**。
+
+### 超分倍率与输出尺寸（FR-10）
+
+CLI `--scale` 支持 1..4 整数倍率（x2 / x4 为 P0 档位），输出尺寸按整数倍率计算：`out = in × scale`（宽高独立计算；奇数尺寸输入乘整数倍率后必为偶数，满足 yuv420p 编码要求）。WebGPU 与 CUDA 两个后端分别校验 `scale ∈ [1,4]`（`UpscaleOptions::validate` / `CudaUpscaler::process`），越界明确报错 `scale must be within 1..4`，不静默改倍率。
+
+验收脚本 `tools/scale_matrix.sh`（PPM 序列逐帧断言尺寸，视频走全链路 `verify_video` 分辨率断言，样本位于 `fixtures/scale/`）实测：
+
+| 用例 | 输入 → 期望输出 | 结果 |
+| --- | --- | --- |
+| S01 | 320×180 x2 → 640×360 | PASS（4/4 帧） |
+| S02 | 320×180 x4 → 1280×720 | PASS |
+| S03 | 321×179（奇数）x2 → 642×358 | PASS |
+| S04 | 323×181（奇数）x4 → 1292×724 | PASS |
+| S05 | 1280×720 x4 → 5120×2880 | PASS |
+| S06 | 视频端到端 x2 | PASS（resolution 断言） |
+| S07 | 视频端到端 x4 | PASS（resolution 断言） |
+| S08/S09 | scale=5 / scale=0（负向） | 被明确拒绝 |
+
+实测 **FR-10：9/9 通过**（CUDA 后端真机执行，含逐帧尺寸断言）。
 
 覆盖 PPM 往返、Lanczos 尺寸/常量色保持、单位缩放、时序钳制、PSNR，以及 CUDA/WebGPU 与 CPU 参考的数值一致性和 1×–4× 缩放。
 
