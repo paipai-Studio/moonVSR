@@ -23,6 +23,11 @@ fn usage() -> String {
     #|    quality  : model=default sharpen=0.8 temporal=0.35 window=5 — archival-grade
     #|  explicit flags and config entries override the preset values.
     #|
+    #|temporal stability (FR-16), applies to every upscale/bench command:
+    #|  --anti-flicker on|off   off is a hard temporal switch: temporal=0 unless
+    #|                          --temporal is given explicitly; on (default) keeps
+    #|                          the preset/config/flag values (reduces flicker)
+    #|
     #|pipeline config (FR-12), applies to every upscale/bench command:
     #|  --model default|fast   operator preset; fast = pure Lanczos3 (sharpen/temporal 0
     #|                         unless given explicitly)
@@ -279,13 +284,15 @@ fn parse_roi(s : String) -> (Int32, Int32, Int32, Int32)? raise {
 }
 
 /// Effective pipeline configuration (FR-12). Priority: explicit CLI flag >
-/// --config file entry > quality preset (FR-15) > builtin default.
+/// anti-flicker off zeroing (FR-16) > --config file entry > quality preset
+/// (FR-15) > builtin default.
 pub struct PipelineConfig {
   model : String
   engine : String
   scale : Int32
   sharpen : Double
   temporal : Double
+  antiflicker : String
   window : Int32
   tile : Int32
   roi : (Int32, Int32, Int32, Int32)?
@@ -300,6 +307,20 @@ fn parse_quality_name(name : String) -> String raise {
   } else {
     raise Failure::Failure(
       "unknown quality preset: \{name} (available: speed, balanced, quality)",
+    )
+  }
+}
+
+///|
+/// Parses --anti-flicker / config "antiflicker" values (FR-16). "off" forces
+/// temporal=0 unless --temporal is given explicitly; "on" keeps whatever the
+/// config/preset/flag layers provide.
+fn parse_antiflicker(name : String) -> String raise {
+  if name == "on" || name == "off" {
+    name
+  } else {
+    raise Failure::Failure(
+      "unknown anti-flicker value: \{name} (available: on, off)",
     )
   }
 }
@@ -332,6 +353,7 @@ fn resolve_config(
   // explicit overrides. Priority: explicit CLI flag > --config entry >
   // quality preset template (default: balanced = historical defaults).
   let mut quality = "balanced"
+  let mut antiflicker = "on"
   let mut engine = "auto"
   let mut scale = 2
   let mut tile = 0
@@ -352,6 +374,7 @@ fn resolve_config(
           "scale" => scale = parse_int(value)
           "sharpen" => cfg_sharpen = Some(parse_double(value))
           "temporal" => cfg_temporal = Some(parse_double(value))
+          "antiflicker" => antiflicker = parse_antiflicker(value)
           "window" => cfg_window = Some(parse_int(value))
           "tile" => tile = parse_int(value)
           "roi" => roi = parse_roi(value)
@@ -365,6 +388,10 @@ fn resolve_config(
     Some(v) => quality = parse_quality_name(v)
     None => ()
   }
+  match flag_value(args, "--anti-flicker") {
+    Some(v) => antiflicker = parse_antiflicker(v)
+    None => ()
+  }
   let (pm, ps, pt, pw) = quality_preset(quality, default_temporal)
   let mut model = pm
   let mut sharpen = ps
@@ -372,6 +399,7 @@ fn resolve_config(
   let mut window = pw
   let mut sharpen_set = false
   let mut temporal_set = false
+  let mut cli_temporal_set = false
   match cfg_model {
     Some(m) => model = m
     None => ()
@@ -417,6 +445,7 @@ fn resolve_config(
     Some(v) => {
       temporal = parse_double(v)
       temporal_set = true
+      cli_temporal_set = true
     }
     None => ()
   }
@@ -440,7 +469,15 @@ fn resolve_config(
       temporal = 0.0
     }
   }
-  { model, engine, scale, sharpen, temporal, window, tile, roi, quality }
+  // FR-16: anti-flicker off is a hard temporal switch - it zeroes the
+  // config/preset temporal but explicit --temporal still wins
+  // (cli_temporal_set; config entries are overridden by the switch).
+  if antiflicker == "off" {
+    if !cli_temporal_set {
+      temporal = 0.0
+    }
+  }
+  { model, engine, scale, sharpen, temporal, antiflicker, window, tile, roi, quality }
 }
 
 ///|
@@ -449,7 +486,7 @@ fn PipelineConfig::summary(self : PipelineConfig) -> String {
     Some((rx, ry, rw, rh)) => "roi=\{rx},\{ry},\{rw},\{rh}"
     None => "roi=off"
   }
-  "config  : quality=\{self.quality} model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} window=\{self.window} tile=\{self.tile} \{roi_txt}"
+  "config  : quality=\{self.quality} model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} antiflicker=\{self.antiflicker} window=\{self.window} tile=\{self.tile} \{roi_txt}"
 }
 
 ///|
@@ -474,6 +511,7 @@ fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
     "scale = \{cfg.scale}\n" +
     "sharpen = \{cfg.sharpen}\n" +
     "temporal = \{cfg.temporal}\n" +
+    "antiflicker = \{cfg.antiflicker}\n" +
     "window = \{cfg.window}\n" +
     "tile = \{cfg.tile}\n" +
     "roi = \{roi_txt}\n"
@@ -564,6 +602,10 @@ fn run_quality() -> Unit {
   println("quality  : model=default sharpen=0.8 temporal=0.35 window=5")
   println("           quality first - stronger sharpening + 5-frame temporal")
   println("           fusion for flicker/noise suppression; archival-grade.")
+  println("")
+  println("anti-flicker (FR-16): --anti-flicker off forces temporal=0 unless")
+  println("--temporal is explicit; on (default) keeps preset/config/flag values.")
+  println("Only frame sequences have history, so the switch matters there.")
 }
 
 ///|

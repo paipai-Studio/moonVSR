@@ -81,6 +81,10 @@ main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
 main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --quality quality
 main.exe quality    # 打印三档参数模板与说明
 
+# 时域稳定性开关（FR-16）：off 硬关闭时序融合（temporal=0），显式 --temporal 仍优先
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --anti-flicker off
+tools/stability_demo.sh    # 生成 off/on 并排对比样例 + 帧间闪烁度量
+
 # 指定后端 / 基准测试
 main.exe upscale ... --engine webgpu
 main.exe bench --width 1280 --height 720 --scale 2 --iters 100 --engine cuda
@@ -162,7 +166,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 49 个：core 21 + webgpu 6 + cuda 12 + main 10
+moon test --target native      # 单元测试 56 个：core 21 + webgpu 6 + cuda 12 + main 17
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
@@ -176,6 +180,7 @@ tools/config_matrix.sh            # FR-12 模型/tile/配置绑定与可复现
 tools/tile_matrix.sh              # FR-13 大分辨率 tile 推理不崩溃、拼接无缝
 tools/roi_matrix.sh               # FR-14 ROI 区域超分（ROI 外保持原始内容）
 tools/quality_matrix.sh           # FR-15 画质档位 speed/balanced/quality 模板与覆盖优先级
+tools/stability_matrix.sh         # FR-16 时域稳定性开关 anti-flicker 与主观对比样例
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -556,6 +561,37 @@ tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --quality speed      # 视频管线省�
 | Q13 | 视频端到端 --quality speed（preset 展开进阶段日志 + 帧数/分辨率断言） | PASS |
 
 实测 **FR-15：15/15 通过**（CUDA 后端真机执行）。单元测试覆盖：三档模板取值、显式 flag 覆盖 preset、config quality 键覆盖 preset、CLI 覆盖 config、未知档位拒绝（CLI 与 config 双路径）。
+
+### 时域稳定性开关（FR-16）
+
+`--anti-flicker on|off`（默认 on）提供帧间闪烁的时域稳定性开关：off 为硬关闭，temporal 强制 0（复用 FR-11 时序窗口机制，GPU/CUDA 管线零改动），显式 `--temporal` 仍然优先；on 保持 quality 档位 / config / flag 提供的时序权重。优先级：显式 CLI flag > anti-flicker off > config 条目 > 档位模板 > 内置默认。开关状态进入流水线配置（摘要行 `antiflicker=`、config 键 `antiflicker`、config-out 回写、ffmpeg_vsr.sh 透传）。
+
+主观样例可对比：`tools/stability_demo.sh` 生成含帧间亮度抖动 + 独立噪声闪烁 + 运动的合成序列，分别以开关关闭/开启超分，输出 `release_demo_stability_off.mp4` / `release_demo_stability_on.mp4` / `release_demo_stability_compare.mp4`（左 off 右 on 并排），并附帧间 MAD 闪烁度量（相邻帧平均绝对差，`tools/lib/verify_flicker.py`）——运动贡献两组相同，MAD 差值即闪烁抑制效果。
+
+```bash
+# 时域稳定性开关（FR-16）
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --anti-flicker off
+tools/stability_demo.sh     # 三份对比样例 + 度量（mp4 输出到项目根目录，已 gitignore）
+```
+
+验收脚本 `tools/stability_matrix.sh`（CUDA A16 真机）实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| S01 | usage 列出 --anti-flicker 开关与 off 语义说明 | PASS |
+| S02 | off == 显式 --temporal 0（其余参数相同，maxdiff=0） | PASS |
+| S03 | off 只归零档位 temporal（0.35→0），sharpen/window 保留（maxdiff=0） | PASS |
+| S04 | off != on（开关真实生效，maxdiff=58） | PASS |
+| S05 | 显式 --temporal 0.2 优先于 off（maxdiff=0） | PASS |
+| S06 | on == 不传开关（默认行为不变，maxdiff=0） | PASS |
+| S07 | config `antiflicker` 键 == --anti-flicker off（maxdiff=0） | PASS |
+| S08 | 摘要行 antiflicker=off + config-out 回写 antiflicker 键 | PASS |
+| S09 | config-out 往返复现（maxdiff=0） | PASS |
+| S10/S11 | 负向 --anti-flicker bogus / config antiflicker=bogus 明确拒绝 | PASS |
+| S12 | 视频端到端 --anti-flicker off（阶段行 antiflicker=off temporal=0.0 + 帧数/分辨率断言） | PASS |
+| S13 | 主观样例对比：三样例生成 + 闪烁度量 on MAD 33.7 < off MAD 43.8（-23%） | PASS |
+
+实测 **FR-16：13/13 通过**（CUDA 后端真机执行）。单元测试覆盖：off 归零 preset/config temporal、显式 --temporal 优先于 off、on 与默认一致、摘要行与 config-out 往返、非法值拒绝（CLI 与 config 双路径）。
 
 FR-11 单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
 

@@ -167,3 +167,87 @@ test "resolve config rejects unknown quality preset" {
   }
   inspect(failed_cfg, content="true")
 }
+
+///|
+test "anti-flicker off zeroes preset temporal, keeps other fields" {
+  let cfg = try! resolve_config(["moonvsr", "upscale", "--anti-flicker", "off"], 0.2)
+  inspect(cfg.antiflicker, content="off")
+  inspect(cfg.temporal, content="0")
+  inspect(cfg.model, content="default")
+  inspect(cfg.sharpen, content="0.6")
+  inspect(cfg.window, content="3")
+}
+
+///|
+test "anti-flicker off zeroes config temporal" {
+  let path = "/tmp/vsr_moonvsr_afcfg.cfg"
+  @fs.write_bytes_to_file(path, ascii_bytes("temporal = 0.5\nantiflicker = off\n"))
+  let cfg = try! resolve_config(["moonvsr", "upscale", "--config", path], 0.2)
+  inspect(cfg.antiflicker, content="off")
+  inspect(cfg.temporal, content="0")
+}
+
+///|
+test "anti-flicker off respects explicit --temporal" {
+  let cfg = try! resolve_config(
+    ["moonvsr", "upscale", "--anti-flicker", "off", "--temporal", "0.4"],
+    0.2,
+  )
+  inspect(cfg.antiflicker, content="off")
+  inspect(cfg.temporal, content="0.4")
+}
+
+///|
+test "anti-flicker off keeps quality preset template except temporal" {
+  let cfg = try! resolve_config(
+    ["moonvsr", "upscale", "--quality", "quality", "--anti-flicker", "off"],
+    0.2,
+  )
+  inspect(cfg.antiflicker, content="off")
+  inspect(cfg.sharpen, content="0.8")
+  inspect(cfg.temporal, content="0")
+  inspect(cfg.window, content="5")
+}
+
+///|
+test "anti-flicker on equals default behaviour" {
+  let on = try! resolve_config(["moonvsr", "upscale", "--anti-flicker", "on"], 0.2)
+  let def = try! resolve_config(["moonvsr", "upscale"], 0.2)
+  inspect(on.antiflicker, content="on")
+  inspect(def.antiflicker, content="on")
+  inspect(on.temporal, content="0.2")
+  inspect(def.temporal, content="0.2")
+}
+
+///|
+test "summary line and config-out round-trip antiflicker" {
+  let cfg = try! resolve_config(["moonvsr", "upscale", "--anti-flicker", "off"], 0.2)
+  inspect(cfg.summary().contains("antiflicker=off"), content="true")
+  save_config_file(cfg, "/tmp/vsr_moonvsr_af_out.cfg")
+  let round = try! resolve_config(
+    ["moonvsr", "upscale", "--config", "/tmp/vsr_moonvsr_af_out.cfg"],
+    0.2,
+  )
+  inspect(round.antiflicker, content="off")
+  inspect(round.temporal, content="0")
+}
+
+///|
+test "resolve config rejects unknown anti-flicker value" {
+  let failed = try {
+    ignore(resolve_config(["moonvsr", "upscale", "--anti-flicker", "bogus"], 0.2))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(failed, content="true")
+  let path = "/tmp/vsr_moonvsr_afbad.cfg"
+  @fs.write_bytes_to_file(path, ascii_bytes("antiflicker = bogus\n"))
+  let failed_cfg = try {
+    ignore(resolve_config(["moonvsr", "upscale", "--config", path], 0.2))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(failed_cfg, content="true")
+}

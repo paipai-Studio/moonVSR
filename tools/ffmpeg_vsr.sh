@@ -12,6 +12,8 @@
 #                                           sequence heads shrink the window when history is short)
 #   --model default|fast                    operator preset (FR-12; fast = pure Lanczos3)
 #   --quality speed|balanced|quality        quality preset template (FR-15; explicit flags win)
+#   --anti-flicker on|off                   temporal stability switch (FR-16, default on;
+#                                           off = hard temporal=0 unless --temporal explicit)
 #   --tile 0|<32..2048>                     tile edge in output pixels (FR-12, 0 = off)
 #   --roi x,y,w,h                           region of interest in source pixels (FR-14);
 #                                           ROI is super-resolved, rest keeps un-enhanced content
@@ -58,6 +60,7 @@ HAVE_WINDOW=0
 MODEL="default"
 HAVE_MODEL=0
 QUALITY="balanced"
+ANTIFLICKER="on"
 TILE="0"
 ROI=""
 CONFIG=""
@@ -79,6 +82,7 @@ while [ $# -gt 0 ]; do
     --window) WINDOW="$2"; HAVE_WINDOW=1; shift 2 ;;
     --model) MODEL="$2"; HAVE_MODEL=1; shift 2 ;;
     --quality) QUALITY="$2"; shift 2 ;;
+    --anti-flicker) ANTIFLICKER="$2"; shift 2 ;;
     --tile) TILE="$2"; shift 2 ;;
     --roi) ROI="$2"; shift 2 ;;
     --config) CONFIG="$2"; shift 2 ;;
@@ -98,12 +102,19 @@ case "$QUALITY" in
   *) echo "unknown --quality preset: $QUALITY (available: speed, balanced, quality)" >&2; exit 2 ;;
 esac
 
+case "$ANTIFLICKER" in
+  on|off) ;;
+  *) echo "unknown --anti-flicker value: $ANTIFLICKER (available: on, off)" >&2; exit 2 ;;
+esac
+
 EFF_MODEL="$P_MODEL"
 if [ "$HAVE_MODEL" = 1 ]; then EFF_MODEL="$MODEL"; fi
 EFF_SHARPEN="$P_SHARPEN"
 if [ "$HAVE_SHARPEN" = 1 ]; then EFF_SHARPEN="$SHARPEN"; fi
 EFF_TEMPORAL="$P_TEMPORAL"
 if [ "$HAVE_TEMPORAL" = 1 ]; then EFF_TEMPORAL="$TEMPORAL"; fi
+# FR-16: off is a hard temporal switch (main.exe zeroes it the same way)
+if [ "$ANTIFLICKER" = "off" ] && [ "$HAVE_TEMPORAL" = 0 ]; then EFF_TEMPORAL="0.0"; fi
 EFF_WINDOW="$P_WINDOW"
 if [ "$HAVE_WINDOW" = 1 ]; then EFF_WINDOW="$WINDOW"; fi
 
@@ -283,8 +294,8 @@ else
   ffmpeg -v error -y -i "$IN" -pix_fmt rgb24 -vsync 0 -f image2 -c:v ppm "$WORK/in/frame_%06d.ppm"
 fi
 
-echo "[2/4] GPU super-resolution x$SCALE (quality=$QUALITY sharpen=$EFF_SHARPEN temporal=$EFF_TEMPORAL window=$EFF_WINDOW model=$EFF_MODEL tile=$TILE${ROI:+ roi=$ROI}) ..."
-GPU_ARGS=(--scale "$SCALE" --sharpen "$EFF_SHARPEN" --temporal "$EFF_TEMPORAL" --window "$EFF_WINDOW" --model "$EFF_MODEL" --quality "$QUALITY" --tile "$TILE")
+echo "[2/4] GPU super-resolution x$SCALE (quality=$QUALITY antiflicker=$ANTIFLICKER sharpen=$EFF_SHARPEN temporal=$EFF_TEMPORAL window=$EFF_WINDOW model=$EFF_MODEL tile=$TILE${ROI:+ roi=$ROI}) ..."
+GPU_ARGS=(--scale "$SCALE" --sharpen "$EFF_SHARPEN" --temporal "$EFF_TEMPORAL" --anti-flicker "$ANTIFLICKER" --window "$EFF_WINDOW" --model "$EFF_MODEL" --quality "$QUALITY" --tile "$TILE")
 if [ -n "$ROI" ]; then
   GPU_ARGS+=(--roi "$ROI")
 fi
