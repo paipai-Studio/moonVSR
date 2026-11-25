@@ -4,6 +4,7 @@ pub struct UpscaleOptions {
   sharpen : Double
   temporal : Double
   window : Int32
+  tile : Int32
 }
 
 ///|
@@ -12,8 +13,9 @@ pub fn UpscaleOptions::new(
   sharpen~ : Double = 0.6,
   temporal~ : Double = 0.0,
   window~ : Int32 = 3,
+  tile~ : Int32 = 0,
 ) -> UpscaleOptions {
-  { scale, sharpen, temporal, window, }
+  { scale, sharpen, temporal, window, tile, }
 }
 
 ///|
@@ -29,6 +31,9 @@ pub fn UpscaleOptions::validate(self : UpscaleOptions) -> Unit raise {
   }
   if self.window != 1 && self.window != 3 && self.window != 5 && self.window != 7 {
     raise Failure::Failure("window must be one of 1/3/5/7")
+  }
+  if self.tile != 0 && (self.tile < 32 || self.tile > 2048) {
+    raise Failure::Failure("tile must be 0 (off) or within 32..2048")
   }
 }
 
@@ -139,6 +144,84 @@ fn push_u32_le(bytes : Array[Byte], offset : Int32, value : Int32) -> Unit {
 }
 
 ///|
+/// FR-12 tile plan for one output rectangle [finish_x, finish_x+finish_w) x
+/// [finish_y, finish_y+finish_h). aux_* is the finish input extent (1px halo
+/// on the current frame), mid_* the vertical-pass input rows (+/-3 halo in
+/// source coordinates). All sampling happens in full-frame coordinates, so a
+/// tiled run is pixel-exact with the untiled one.
+pub struct TilePlan {
+  finish_x : Int32
+  finish_y : Int32
+  finish_w : Int32
+  finish_h : Int32
+  aux_x : Int32
+  aux_y : Int32
+  aux_w : Int32
+  aux_h : Int32
+  mid_y : Int32
+  mid_h : Int32
+}
+
+///|
+fn min_i32(a : Int32, b : Int32) -> Int32 {
+  if a < b {
+    a
+  } else {
+    b
+  }
+}
+
+///|
+fn max_i32(a : Int32, b : Int32) -> Int32 {
+  if a > b {
+    a
+  } else {
+    b
+  }
+}
+
+///|
+fn TilePlan::build(
+  cx0 : Int32,
+  cy0 : Int32,
+  cx1 : Int32,
+  cy1 : Int32,
+  dst_w : Int32,
+  dst_h : Int32,
+  src_h : Int32,
+  scale : Int32,
+) -> TilePlan {
+  let aux_x = max_i32(cx0 - 1, 0)
+  let aux_y = max_i32(cy0 - 1, 0)
+  let aux_x1 = min_i32(cx1 + 1, dst_w)
+  let aux_y1 = min_i32(cy1 + 1, dst_h)
+  let scale_f = scale.to_double()
+  let mut mid_y = ((aux_y.to_double() + 0.5) / scale_f - 0.5).floor().to_int() - 3
+  if mid_y < 0 {
+    mid_y = 0
+  }
+  let mut mid_y1 = ((aux_y1.to_double() - 0.5) / scale_f - 0.5).floor().to_int() + 4
+  if mid_y1 > src_h {
+    mid_y1 = src_h
+  }
+  if mid_y1 <= mid_y {
+    mid_y1 = mid_y + 1
+  }
+  {
+    finish_x: cx0,
+    finish_y: cy0,
+    finish_w: cx1 - cx0,
+    finish_h: cy1 - cy0,
+    aux_x,
+    aux_y,
+    aux_w: aux_x1 - aux_x,
+    aux_h: aux_y1 - aux_y,
+    mid_y,
+    mid_h: mid_y1 - mid_y,
+  }
+}
+
+///|
 fn pack_params(
   src_w : Int32,
   src_h : Int32,
@@ -148,9 +231,17 @@ fn pack_params(
   sharpen_milli : Int32,
   temporal_milli : Int32,
   hist_count : Int32,
+  reg_x : Int32,
+  reg_y : Int32,
+  reg_w : Int32,
+  reg_h : Int32,
+  in_off_x : Int32,
+  in_off_y : Int32,
+  in_w : Int32,
+  in_h : Int32,
   weights : Array[Int32],
 ) -> Bytes {
-  let bytes : Array[Byte] = Array::make(64, b'\x00')
+  let bytes : Array[Byte] = Array::make(96, b'\x00')
   push_u32_le(bytes, 0, src_w)
   push_u32_le(bytes, 4, src_h)
   push_u32_le(bytes, 8, dst_w)
@@ -163,6 +254,14 @@ fn pack_params(
   for i in 0..<6 {
     push_u32_le(bytes, 36 + i * 4, weights[i])
   }
+  push_u32_le(bytes, 60, reg_x)
+  push_u32_le(bytes, 64, reg_y)
+  push_u32_le(bytes, 68, reg_w)
+  push_u32_le(bytes, 72, reg_h)
+  push_u32_le(bytes, 76, in_off_x)
+  push_u32_le(bytes, 80, in_off_y)
+  push_u32_le(bytes, 84, in_w)
+  push_u32_le(bytes, 88, in_h)
   Bytes::from_array(bytes)
 }
 
@@ -194,12 +293,9 @@ pub fn GpuUpscaler::process(
   let dst_w = frame.width * options.scale
   let dst_h = frame.height * options.scale
   let out_size = dst_w * dst_h * 4
-  let mid_size = dst_w * frame.height * 4
   let storage = @wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_STORAGE)
 
   let src_buf = device.create_buffer_init(usage=storage, frame.to_rgba_bytes())
-  let tmp_h = device.create_buffer(size=mid_size.to_uint64(), usage=storage)
-  let tmp_v = device.create_buffer(size=out_size.to_uint64(), usage=storage)
   let out_buf = device.create_buffer(
     size=out_size.to_uint64(),
     usage=@wgpu.BufferUsage::from_u64(
@@ -252,88 +348,163 @@ pub fn GpuUpscaler::process(
 
   let sharpen_milli = milli(options.sharpen, 0, 1500)
   let temporal_milli = milli(options.temporal, 0, 900)
-  let params_h = device.create_buffer_init(
-    usage=@wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_UNIFORM),
-    pack_params(
-      frame.width,
-      frame.height,
-      dst_w,
-      dst_h,
-      options.scale,
-      sharpen_milli,
-      temporal_milli,
-      count,
-      weights,
-    ),
-  )
-  let params_v = device.create_buffer_init(
-    usage=@wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_UNIFORM),
-    pack_params(
-      frame.width,
-      frame.height,
-      dst_w,
-      dst_h,
-      options.scale,
-      sharpen_milli,
-      temporal_milli,
-      count,
-      weights,
-    ),
-  )
-  let params_f = device.create_buffer_init(
-    usage=@wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_UNIFORM),
-    pack_params(
-      frame.width,
-      frame.height,
-      dst_w,
-      dst_h,
-      options.scale,
-      sharpen_milli,
-      temporal_milli,
-      count,
-      weights,
-    ),
-  )
 
-  let builder_h = @wgpu.BindGroupBuilder::new(max_entries=3UL)
-  check_bind(builder_h.add_buffer(0U, params_h), "h/params")
-  check_bind(builder_h.add_buffer(1U, src_buf), "h/src")
-  check_bind(builder_h.add_buffer(2U, tmp_h), "h/dst")
-  let bind_h = builder_h.finish(device, self.layout_h)
-
-  let builder_v = @wgpu.BindGroupBuilder::new(max_entries=3UL)
-  check_bind(builder_v.add_buffer(0U, params_v), "v/params")
-  check_bind(builder_v.add_buffer(1U, tmp_h), "v/src")
-  check_bind(builder_v.add_buffer(2U, tmp_v), "v/dst")
-  let bind_v = builder_v.finish(device, self.layout_v)
-
-  let builder_f = @wgpu.BindGroupBuilder::new(max_entries=9UL)
-  check_bind(builder_f.add_buffer(0U, params_f), "f/params")
-  check_bind(builder_f.add_buffer(1U, tmp_v), "f/cur")
-  for i in 0..<6 {
-    check_bind(
-      builder_f.add_buffer((2 + i).reinterpret_as_uint(), hist_bufs[i]),
-      "f/hist\{i}",
-    )
+  // FR-12 tile execution: tile = 0 means a single region covering the whole
+  // frame (identical math); otherwise the frame is processed tile by tile.
+  let tile_w = if options.tile <= 0 {
+    dst_w
+  } else {
+    min_i32(options.tile, dst_w)
   }
-  check_bind(builder_f.add_buffer(8U, out_buf), "f/out")
-  let bind_f = builder_f.finish(device, self.layout_finish)
+  let tile_h = if options.tile <= 0 {
+    dst_h
+  } else {
+    min_i32(options.tile, dst_h)
+  }
 
   let encoder = device.create_command_encoder()
   let pass = encoder.begin_compute_pass()
-  pass.set_pipeline(self.pipeline_h)
-  pass.set_bind_group0(bind_h)
-  pass.dispatch_workgroups(
-    workgroup_count(dst_w),
-    workgroup_count(frame.height),
-    1U,
-  )
-  pass.set_pipeline(self.pipeline_v)
-  pass.set_bind_group0(bind_v)
-  pass.dispatch_workgroups(workgroup_count(dst_w), workgroup_count(dst_h), 1U)
-  pass.set_pipeline(self.pipeline_finish)
-  pass.set_bind_group0(bind_f)
-  pass.dispatch_workgroups(workgroup_count(dst_w), workgroup_count(dst_h), 1U)
+  let temporaries : Array[@wgpu.Buffer] = []
+  let temp_binds : Array[@wgpu.BindGroup] = []
+  let mut cy0 = 0
+  while cy0 < dst_h {
+    let cy1 = min_i32(cy0 + tile_h, dst_h)
+    let mut cx0 = 0
+    while cx0 < dst_w {
+      let cx1 = min_i32(cx0 + tile_w, dst_w)
+      let plan = TilePlan::build(
+        cx0, cy0, cx1, cy1, dst_w, dst_h, frame.height, options.scale,
+      )
+      let mid_buf = device.create_buffer(
+        size=(plan.aux_w * plan.mid_h * 4).to_uint64(),
+        usage=storage,
+      )
+      let cur_buf = device.create_buffer(
+        size=(plan.aux_w * plan.aux_h * 4).to_uint64(),
+        usage=storage,
+      )
+      let params_h = device.create_buffer_init(
+        usage=@wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_UNIFORM),
+        pack_params(
+          frame.width,
+          frame.height,
+          dst_w,
+          dst_h,
+          options.scale,
+          sharpen_milli,
+          temporal_milli,
+          count,
+          plan.aux_x,
+          plan.mid_y,
+          plan.aux_w,
+          plan.mid_h,
+          0,
+          0,
+          0,
+          0,
+          weights,
+        ),
+      )
+      let params_v = device.create_buffer_init(
+        usage=@wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_UNIFORM),
+        pack_params(
+          frame.width,
+          frame.height,
+          dst_w,
+          dst_h,
+          options.scale,
+          sharpen_milli,
+          temporal_milli,
+          count,
+          plan.aux_x,
+          plan.aux_y,
+          plan.aux_w,
+          plan.aux_h,
+          0,
+          plan.mid_y,
+          plan.aux_w,
+          plan.mid_h,
+          weights,
+        ),
+      )
+      let params_f = device.create_buffer_init(
+        usage=@wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_UNIFORM),
+        pack_params(
+          frame.width,
+          frame.height,
+          dst_w,
+          dst_h,
+          options.scale,
+          sharpen_milli,
+          temporal_milli,
+          count,
+          plan.finish_x,
+          plan.finish_y,
+          plan.finish_w,
+          plan.finish_h,
+          plan.aux_x,
+          plan.aux_y,
+          plan.aux_w,
+          plan.aux_h,
+          weights,
+        ),
+      )
+      let builder_h = @wgpu.BindGroupBuilder::new(max_entries=3UL)
+      check_bind(builder_h.add_buffer(0U, params_h), "h/params")
+      check_bind(builder_h.add_buffer(1U, src_buf), "h/src")
+      check_bind(builder_h.add_buffer(2U, mid_buf), "h/dst")
+      let bind_h = builder_h.finish(device, self.layout_h)
+      let builder_v = @wgpu.BindGroupBuilder::new(max_entries=3UL)
+      check_bind(builder_v.add_buffer(0U, params_v), "v/params")
+      check_bind(builder_v.add_buffer(1U, mid_buf), "v/src")
+      check_bind(builder_v.add_buffer(2U, cur_buf), "v/dst")
+      let bind_v = builder_v.finish(device, self.layout_v)
+      let builder_f = @wgpu.BindGroupBuilder::new(max_entries=9UL)
+      check_bind(builder_f.add_buffer(0U, params_f), "f/params")
+      check_bind(builder_f.add_buffer(1U, cur_buf), "f/cur")
+      for i in 0..<6 {
+        check_bind(
+          builder_f.add_buffer((2 + i).reinterpret_as_uint(), hist_bufs[i]),
+          "f/hist\{i}",
+        )
+      }
+      check_bind(builder_f.add_buffer(8U, out_buf), "f/out")
+      let bind_f = builder_f.finish(device, self.layout_finish)
+
+      pass.set_pipeline(self.pipeline_h)
+      pass.set_bind_group0(bind_h)
+      pass.dispatch_workgroups(
+        workgroup_count(plan.aux_w),
+        workgroup_count(plan.mid_h),
+        1U,
+      )
+      pass.set_pipeline(self.pipeline_v)
+      pass.set_bind_group0(bind_v)
+      pass.dispatch_workgroups(
+        workgroup_count(plan.aux_w),
+        workgroup_count(plan.aux_h),
+        1U,
+      )
+      pass.set_pipeline(self.pipeline_finish)
+      pass.set_bind_group0(bind_f)
+      pass.dispatch_workgroups(
+        workgroup_count(plan.finish_w),
+        workgroup_count(plan.finish_h),
+        1U,
+      )
+
+      temporaries.push(mid_buf)
+      temporaries.push(cur_buf)
+      temporaries.push(params_h)
+      temporaries.push(params_v)
+      temporaries.push(params_f)
+      temp_binds.push(bind_h)
+      temp_binds.push(bind_v)
+      temp_binds.push(bind_f)
+      cx0 = cx0 + tile_w
+    }
+    cy0 = cy0 + tile_h
+  }
   pass.end()
   pass.release()
   encoder.copy_buffer_to_buffer(
@@ -350,15 +521,13 @@ pub fn GpuUpscaler::process(
   let data = staging.readback(self.ctx.instance, 0UL, out_size.to_uint64())
   cmd.release()
   encoder.release()
-  bind_h.release()
-  bind_v.release()
-  bind_f.release()
-  params_h.release()
-  params_v.release()
-  params_f.release()
+  for bind in temp_binds {
+    bind.release()
+  }
+  for buf in temporaries {
+    buf.release()
+  }
   src_buf.release()
-  tmp_h.release()
-  tmp_v.release()
   for i in 0..<6 {
     hist_bufs[i].release()
   }

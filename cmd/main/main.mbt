@@ -6,14 +6,24 @@ fn usage() -> String {
     #|commands:
     #|  probe                                   print CUDA / WebGPU device status
     #|  upscale --in <in.ppm> --out <out.ppm>   super-resolve a single PPM frame
-#|  upscale --in-dir <dir> --out-dir <dir>  process a numbered PPM frame sequence
-#|          [--scale 2] [--sharpen 0.6] [--temporal 0.2] [--window 3] [--quiet]
-#|          [--engine auto|cuda|webgpu]   --window: 1/3/5/7 (causal temporal window;
-#|          sequence heads shrink the window when history is short)
+    #|  upscale --in-dir <dir> --out-dir <dir>  process a numbered PPM frame sequence
+    #|          [--scale 2] [--sharpen 0.6] [--temporal 0.2] [--window 3] [--quiet]
+    #|          [--engine auto|cuda|webgpu]   --window: 1/3/5/7 (causal temporal window;
+    #|          sequence heads shrink the window when history is short)
     #|  upscale --in-raw <frames> --raw-format <fmt> --width W --height H --out-dir <dir>
     #|          <fmt>: rgb24|bgr24|rgba|bgra|yuv420p|yuv422p|yuv444p|nv12
     #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
     #|  bench [--width 320] [--height 180] [--scale 2] [--iters 10]
+    #|
+    #|pipeline config (FR-12), applies to every upscale/bench command:
+    #|  --model default|fast   operator preset; fast = pure Lanczos3 (sharpen/temporal 0
+    #|                         unless given explicitly)
+    #|  --tile 0|<32..2048>    tile edge in output pixels; 0 = whole frame (default).
+    #|                         Tiled runs are pixel-exact with untiled ones.
+    #|  --config <file>        load key = value config (model, engine, scale, sharpen,
+    #|                         temporal, window, tile); explicit flags win
+    #|  --config-out <file>    save the effective pipeline config after the run
+    #|  every run prints "config : ..." summarizing the effective settings
     #|
     #|video pipeline: tools/ffmpeg_vsr.sh <in.mp4> <out.mp4> <scale>
     #|
@@ -113,23 +123,227 @@ fn int_flag(
 }
 
 ///|
-fn double_flag(
-  args : Array[String],
-  name : String,
-  fallback : Double,
-) -> Double raise {
-  match flag_value(args, name) {
-    Some(v) => parse_double(v)
-    None => fallback
-  }
-}
-
-///|
 fn required_flag(args : Array[String], name : String) -> String raise {
   match flag_value(args, name) {
     Some(v) => v
     None => raise Failure::Failure(name + " is required")
   }
+}
+
+///|
+fn byte_is_space(b : Byte) -> Bool {
+  let v = b.to_int()
+  v == 32 || v == 9 || v == 13 || v == 10
+}
+
+///|
+/// Parses "key = value" lines ('#' comments, blank lines ignored). Works on
+/// raw bytes so UTF-8 paths/values round-trip through decode_lossy.
+fn parse_config_bytes(data : Bytes) -> Array[(String, String)] raise {
+  let pairs : Array[(String, String)] = []
+  let n = data.length()
+  let mut line_start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || data[i].to_int() == 10 {
+      let mut stop = i
+      while stop > line_start && data[stop - 1].to_int() == 13 {
+        stop = stop - 1
+      }
+      let mut eff = stop
+      for k in line_start..<stop {
+        if data[k].to_int() == 35 {
+          eff = k
+          break
+        }
+      }
+      let mut s = line_start
+      let mut e = eff
+      while s < e && byte_is_space(data[s]) {
+        s = s + 1
+      }
+      while e > s && byte_is_space(data[e - 1]) {
+        e = e - 1
+      }
+      if s < e {
+        let mut eq = -1
+        for k in s..<e {
+          if data[k].to_int() == 61 {
+            eq = k
+            break
+          }
+        }
+        if eq < 0 {
+          let text = @utf8.decode_lossy(data[s:e])
+          raise Failure::Failure(
+            "invalid config line (expected key = value): \{text}",
+          )
+        }
+        let ks = s
+        let mut ke = eq
+        while ks < ke && byte_is_space(data[ke - 1]) {
+          ke = ke - 1
+        }
+        let mut vs = eq + 1
+        let mut ve = e
+        while vs < ve && byte_is_space(data[vs]) {
+          vs = vs + 1
+        }
+        while ve > vs && byte_is_space(data[ve - 1]) {
+          ve = ve - 1
+        }
+        let key = @utf8.decode_lossy(data[ks:ke])
+        let value = @utf8.decode_lossy(data[vs:ve])
+        pairs.push((key, value))
+      }
+      line_start = i + 1
+    }
+    i = i + 1
+  }
+  pairs
+}
+
+///|
+fn parse_model_name(name : String) -> String raise {
+  if name == "default" || name == "fast" {
+    name
+  } else {
+    raise Failure::Failure("unknown model: \{name} (available: default, fast)")
+  }
+}
+
+///|
+fn parse_engine_name(name : String) -> String raise {
+  if name == "auto" || name == "cuda" || name == "webgpu" {
+    name
+  } else {
+    raise Failure::Failure("unknown engine: \{name} (available: auto, cuda, webgpu)")
+  }
+}
+
+///|
+/// Effective pipeline configuration (FR-12). Priority: explicit CLI flag >
+/// --config file entry > model preset default.
+pub struct PipelineConfig {
+  model : String
+  engine : String
+  scale : Int32
+  sharpen : Double
+  temporal : Double
+  window : Int32
+  tile : Int32
+}
+
+///|
+fn resolve_config(
+  args : Array[String],
+  default_temporal : Double,
+) -> PipelineConfig raise {
+  let mut model = "default"
+  let mut engine = "auto"
+  let mut scale = 2
+  let mut sharpen = 0.6
+  let mut sharpen_set = false
+  let mut temporal = default_temporal
+  let mut temporal_set = false
+  let mut window = 3
+  let mut tile = 0
+  match flag_value(args, "--config") {
+    Some(path) => {
+      let data = @fs.read_file(path)
+      for pair in parse_config_bytes(data) {
+        let (key, value) = pair
+        match key {
+          "model" => model = parse_model_name(value)
+          "engine" => engine = parse_engine_name(value)
+          "scale" => scale = parse_int(value)
+          "sharpen" => {
+            sharpen = parse_double(value)
+            sharpen_set = true
+          }
+          "temporal" => {
+            temporal = parse_double(value)
+            temporal_set = true
+          }
+          "window" => window = parse_int(value)
+          "tile" => tile = parse_int(value)
+          other => raise Failure::Failure("unknown config key: \{other}")
+        }
+      }
+    }
+    None => ()
+  }
+  match flag_value(args, "--model") {
+    Some(v) => model = parse_model_name(v)
+    None => ()
+  }
+  match flag_value(args, "--engine") {
+    Some(v) => engine = parse_engine_name(v)
+    None => ()
+  }
+  match flag_value(args, "--scale") {
+    Some(v) => scale = parse_int(v)
+    None => ()
+  }
+  match flag_value(args, "--sharpen") {
+    Some(v) => {
+      sharpen = parse_double(v)
+      sharpen_set = true
+    }
+    None => ()
+  }
+  match flag_value(args, "--temporal") {
+    Some(v) => {
+      temporal = parse_double(v)
+      temporal_set = true
+    }
+    None => ()
+  }
+  match flag_value(args, "--window") {
+    Some(v) => window = parse_int(v)
+    None => ()
+  }
+  match flag_value(args, "--tile") {
+    Some(v) => tile = parse_int(v)
+    None => ()
+  }
+  if model == "fast" {
+    if !sharpen_set {
+      sharpen = 0.0
+    }
+    if !temporal_set {
+      temporal = 0.0
+    }
+  }
+  { model, engine, scale, sharpen, temporal, window, tile }
+}
+
+///|
+fn PipelineConfig::summary(self : PipelineConfig) -> String {
+  "config  : model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} window=\{self.window} tile=\{self.tile}"
+}
+
+///|
+fn ascii_bytes(text : String) -> Bytes {
+  let arr : Array[Byte] = []
+  for i in 0..<text.length() {
+    arr.push((text.unsafe_get(i).to_int() & 0xFF).to_byte())
+  }
+  Bytes::from_array(arr)
+}
+
+///|
+fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
+  let text = "# moonVSR pipeline config (FR-12)\n" +
+    "model = \{cfg.model}\n" +
+    "engine = \{cfg.engine}\n" +
+    "scale = \{cfg.scale}\n" +
+    "sharpen = \{cfg.sharpen}\n" +
+    "temporal = \{cfg.temporal}\n" +
+    "window = \{cfg.window}\n" +
+    "tile = \{cfg.tile}\n"
+  @fs.write_bytes_to_file(path, ascii_bytes(text))
+  println("config-out: \{path}")
 }
 
 ///|
@@ -152,6 +366,7 @@ fn Processor::process(
         options.sharpen,
         options.temporal,
         options.window,
+        options.tile,
       )
     WebGpu(upscaler) => upscaler.process(image, options)
   }
@@ -174,16 +389,7 @@ fn Processor::release(self : Processor) -> Unit {
 }
 
 ///|
-fn requested_engine(args : Array[String]) -> String {
-  match flag_value(args, "--engine") {
-    Some(v) => v
-    None => "auto"
-  }
-}
-
-///|
-fn create_processor(args : Array[String]) -> Processor raise {
-  let engine = requested_engine(args)
+fn create_processor(engine : String) -> Processor raise {
   if engine == "cuda" || engine == "auto" {
     if @cuda.CudaUpscaler::available() {
       let upscaler = @cuda.CudaUpscaler::create()
@@ -229,6 +435,14 @@ fn zero_pad(value : Int32, width : Int32) -> String {
 }
 
 ///|
+fn save_config_if_requested(cfg : PipelineConfig, args : Array[String]) -> Unit raise {
+  match flag_value(args, "--config-out") {
+    Some(path) => save_config_file(cfg, path)
+    None => ()
+  }
+}
+
+///|
 fn run_upscale_raw(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in-raw")
   let output_dir = required_flag(args, "--out-dir")
@@ -239,10 +453,6 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   if width <= 0 || height <= 0 {
     raise Failure::Failure("--width and --height are required for raw input")
   }
-  let scale = int_flag(args, "--scale", 2)
-  let sharpen = double_flag(args, "--sharpen", 0.6)
-  let temporal = double_flag(args, "--temporal", 0.0)
-  let window = int_flag(args, "--window", 3)
   let limit = int_flag(args, "--limit", 0)
   let matrix_name = match flag_value(args, "--color-matrix") {
     Some(v) => v
@@ -254,24 +464,28 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   }
   let matrix = @core.ColorMatrix::from_name(matrix_name)
   let range = @core.ColorRange::from_name(range_name)
+  let cfg = resolve_config(args, 0.0)
   let data = @fs.read_file(input)
   let total = @core.raw_frame_count(raw, data, width, height)
   let frame_size = raw.frame_size(width, height)
   let count = if limit > 0 && limit < total { limit } else { total }
   println(
-    "input   : \{input} (\{total} raw frames, \{width}x\{height}, scale x\{scale})",
+    "input   : \{input} (\{total} raw frames, \{width}x\{height}, scale x\{cfg.scale})",
   )
   println("raw     : \{raw_name} / matrix=\{matrix_name} / range=\{range_name}")
-  if temporal > 0.0 && window > 1 {
-    println(
-      "temporal: window=\{window} (history up to \{(window - 1) / 2} frames, edge policy: shrink window at sequence head)",
-    )
-  }
+  println(cfg.summary())
   if !@fs.path_exists(output_dir) {
     @fs.create_dir(output_dir)
   }
-  let processor = create_processor(args)
-  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~, window~)
+  let processor = create_processor(cfg.engine)
+  save_config_if_requested(cfg, args)
+  let options = @gpu.UpscaleOptions::new(
+    scale=cfg.scale,
+    sharpen=cfg.sharpen,
+    temporal=cfg.temporal,
+    window=cfg.window,
+    tile=cfg.tile,
+  )
   let started = @env.now()
   for i in 0..<count {
     let frame_started = @env.now()
@@ -304,14 +518,11 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
 fn run_upscale(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in")
   let output = required_flag(args, "--out")
-  let scale = int_flag(args, "--scale", 2)
-  let sharpen = double_flag(args, "--sharpen", 0.6)
-  let temporal = double_flag(args, "--temporal", 0.0)
-  let window = int_flag(args, "--window", 3)
+  let cfg = resolve_config(args, 0.0)
   let image = @core.parse_ppm(@fs.read_file(input))
-  if window != 1 {
+  if cfg.window != 1 {
     println(
-      "temporal: single-frame input has no history, window \{window} falls back to 1",
+      "temporal: single-frame input has no history, window \{cfg.window} falls back to 1",
     )
   }
   println(
@@ -323,11 +534,19 @@ fn run_upscale(args : Array[String]) -> Unit raise {
     image.height.to_string() +
     ")",
   )
-  let processor = create_processor(args)
+  println(cfg.summary())
+  let processor = create_processor(cfg.engine)
+  save_config_if_requested(cfg, args)
   let started = @env.now()
   let result = processor.process(
     image,
-    @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~, window~),
+    @gpu.UpscaleOptions::new(
+      scale=cfg.scale,
+      sharpen=cfg.sharpen,
+      temporal=cfg.temporal,
+      window=cfg.window,
+      tile=cfg.tile,
+    ),
   )
   let elapsed = @env.now() - started
   let ppm = @core.encode_ppm(result)
@@ -350,10 +569,7 @@ fn run_upscale(args : Array[String]) -> Unit raise {
 fn run_upscale_dir(args : Array[String]) -> Unit raise {
   let input_dir = required_flag(args, "--in-dir")
   let output_dir = required_flag(args, "--out-dir")
-  let scale = int_flag(args, "--scale", 2)
-  let sharpen = double_flag(args, "--sharpen", 0.6)
-  let temporal = double_flag(args, "--temporal", 0.2)
-  let window = int_flag(args, "--window", 3)
+  let cfg = resolve_config(args, 0.2)
   let files : Array[String] = []
   for name in @fs.read_dir(input_dir) {
     if name.has_suffix(".ppm") {
@@ -362,16 +578,19 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   }
   files.sort_by(fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
   println("frames  : \{files.length()} PPM files from \{input_dir}")
-  let processor = create_processor(args)
+  let processor = create_processor(cfg.engine)
+  save_config_if_requested(cfg, args)
   if !@fs.path_exists(output_dir) {
     @fs.create_dir(output_dir)
   }
-  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~, window~)
-  if temporal > 0.0 && window > 1 {
-    println(
-      "temporal: window=\{window} (history up to \{(window - 1) / 2} frames, edge policy: shrink window at sequence head)",
-    )
-  }
+  let options = @gpu.UpscaleOptions::new(
+    scale=cfg.scale,
+    sharpen=cfg.sharpen,
+    temporal=cfg.temporal,
+    window=cfg.window,
+    tile=cfg.tile,
+  )
+  println(cfg.summary())
   let quiet = match flag_value(args, "--quiet") {
     Some(_) => true
     None => false
@@ -414,7 +633,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     0.0
   }
   println(
-    "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{scale}",
+    "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{cfg.scale}",
   )
   processor.release()
 }
@@ -438,14 +657,18 @@ fn synthetic_frame(width : Int32, height : Int32) -> @core.Image {
 fn run_bench(args : Array[String]) -> Unit raise {
   let width = int_flag(args, "--width", 320)
   let height = int_flag(args, "--height", 180)
-  let scale = int_flag(args, "--scale", 2)
   let iters = int_flag(args, "--iters", 10)
-  let sharpen = double_flag(args, "--sharpen", 0.6)
-  let temporal = double_flag(args, "--temporal", 0.0)
-  let window = int_flag(args, "--window", 3)
+  let cfg = resolve_config(args, 0.0)
   let frame = synthetic_frame(width, height)
-  let processor = create_processor(args)
-  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~, window~)
+  let processor = create_processor(cfg.engine)
+  save_config_if_requested(cfg, args)
+  let options = @gpu.UpscaleOptions::new(
+    scale=cfg.scale,
+    sharpen=cfg.sharpen,
+    temporal=cfg.temporal,
+    window=cfg.window,
+    tile=cfg.tile,
+  )
   ignore(processor.process(frame, options))
   processor.reset_temporal()
   let started = @env.now()
@@ -456,7 +679,7 @@ fn run_bench(args : Array[String]) -> Unit raise {
   let per_frame = elapsed.to_double() / iters.to_double()
   let fps = if per_frame > 0.0 { 1000.0 / per_frame } else { 0.0 }
   println(
-    "\{width}x\{height} -> \{width * scale}x\{height * scale} | scale x\{scale} | \{iters} frames in \{elapsed} ms | \{per_frame} ms/frame | \{fps} fps",
+    "\{width}x\{height} -> \{width * cfg.scale}x\{height * cfg.scale} | scale x\{cfg.scale} | \{iters} frames in \{elapsed} ms | \{per_frame} ms/frame | \{fps} fps",
   )
   processor.release()
 }

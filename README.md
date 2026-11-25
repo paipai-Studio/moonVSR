@@ -68,6 +68,11 @@ main.exe upscale --in in.ppm --out out.ppm --scale 2 --sharpen 0.6
 main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --sharpen 0.6 --temporal 0.2 --window 3 --engine auto
 
+# 流水线配置（FR-12）：模型预设 / tile 分块 / 配置文件复现
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+    --model fast --tile 256 --config-out effective.cfg   # 保存生效配置
+main.exe upscale --in-dir frames/ --out-dir out2/ --config effective.cfg  # 复现
+
 # 指定后端 / 基准测试
 main.exe upscale ... --engine webgpu
 main.exe bench --width 1280 --height 720 --scale 2 --iters 100 --engine cuda
@@ -149,7 +154,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 33 个：core 21 + webgpu 4 + cuda 8
+moon test --target native      # 单元测试 40 个：core 21 + webgpu 5 + cuda 8 + main 6
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
@@ -159,6 +164,7 @@ tools/range_matrix.sh             # FR-05 指定时间区间/帧范围（起止�
 tools/hdr_matrix.sh               # FR-06 HDR10/HLG 元数据识别与保留（明确提示）
 tools/scale_matrix.sh             # FR-10 x2/x4 超分倍率与输出尺寸关系
 tools/window_matrix.sh            # FR-11 时序窗口 1/3/5/7 与边界收缩策略
+tools/config_matrix.sh            # FR-12 模型/tile/配置绑定与可复现
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -408,7 +414,43 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.4 --window 7
 
 实测 **FR-11：9/9 通过**（CUDA 后端真机执行，运动序列逐像素比对）。
 
-单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
+### 模型选择、流水线配置与可复现（FR-12）
+
+CLI 将「模型预设 + 参数（尺度/窗口/tile）+ 引擎」统一绑定到流水线配置：每个 upscale/bench 命令都会打印生效配置摘要（`config  : model=... scale=... sharpen=... temporal=... window=... tile=...`），支持配置文件加载与保存，同配置复现逐像素一致的输出。
+
+```bash
+# 模型预设（--model）：default = Lanczos3 + 边缘锐化 + 时序融合；fast = 纯 Lanczos3
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --model fast
+# tile 分块：输出坐标 tile 边长（0 = 整帧，默认）；分块执行与整帧逐像素一致
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --tile 256
+# 配置文件（key = value，# 注释）；显式参数 > 配置文件 > 预设默认
+main.exe upscale ... --config pipeline.cfg --config-out effective.cfg
+```
+
+- **模型预设**：`--model default|fast`。`fast` 在用户未显式指定时强制 `sharpen=0`、`temporal=0`（纯重采样档）；显式传入的参数优先级最高。未知模型名明确报错。
+- **tile 分块**：`--tile 0|<32..2048>`（输出像素边长）。三个 GPU pass 全部区域化（finish 1px halo、垂直 pass ±3 源行 halo，采样保持全图坐标），中间缓冲按 tile 分配；**tiled 输出与 untiled 逐像素一致**（奇数尺寸/非整除边界同样成立）。tile 大于帧尺寸自动按整帧处理。
+- **配置可复现**：`--config <file>` 加载 `key = value` 格式（键：`model/engine/scale/sharpen/temporal/window/tile`，`#` 注释，未知键报错）；`--config-out <file>` 在设备解析后写出本次生效配置（含 resolved engine），可直接作为下次 `--config` 输入——同配置重跑输出逐像素一致（验收 C05）。
+- **配置摘要**：每个 run 打印 `config  :` 摘要行；ffmpeg_vsr.sh 同步透传 `--model/--tile/--config` 并在 `[2/4]` 行显示。
+
+验收脚本 `tools/config_matrix.sh`（运动序列逐像素断言 + 视频全链路，样本位于 `fixtures/config/`）实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| C01 | model=fast == 显式 sharpen=0/temporal=0（maxdiff=0） | PASS |
+| C02 | --config 文件 == 等效显式参数（maxdiff=0） | PASS |
+| C03 | tile=64 == tile=0（maxdiff=0） | PASS |
+| C04 | 奇数尺寸 65×37、tile=32 非整除 == tile=0（maxdiff=0） | PASS |
+| C05 | config-out 保存 → 重新加载复现（maxdiff=0） | PASS |
+| C06 | 摘要行字段齐全 + config-out 含 resolved engine | PASS |
+| C07 | 负向：--model unknown / --tile 16 / 配置未知键明确拒绝 | PASS |
+| C08 | model=fast != default（模型选择真实生效，maxdiff=21） | PASS |
+| C09 | 视频端到端 --model fast --tile 128（帧数/分辨率断言） | PASS |
+
+实测 **FR-12：11/11 通过**（CUDA 后端真机执行）。
+
+FR-12 单元测试覆盖：tile 校验（合法/非法值）、配置解析（注释/空白/CRLF/缺 `=` 报错）、预设绑定（fast 强制零参数）、优先级（显式 > 配置文件 > 预设）、CUDA tiled 与 untiled 三帧序列逐像素一致（window 融合开启，17×13 奇数尺寸）。
+
+FR-11 单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
 
 覆盖 PPM 往返、Lanczos 尺寸/常量色保持、单位缩放、时序钳制、PSNR，以及 CUDA/WebGPU 与 CPU 参考的数值一致性和 1×–4× 缩放。
 

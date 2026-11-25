@@ -3,7 +3,17 @@
 /// it keeps the CPU-side packing endianness-exact and avoids float bit games.
 ///
 /// layout: src_w, src_h, dst_w, dst_h, scale_num, scale_den, sharpen_milli,
-/// temporal_milli, hist_count, w0..w5 (temporal window weights, milli)
+/// temporal_milli, hist_count, w0..w5 (temporal window weights, milli),
+/// then the FR-12 tile region:
+///   reg_x/reg_y/reg_w/reg_h : output region of this pass in full-frame
+///                             coordinates (dispatch size = reg_w x reg_h)
+///   in_off_x/in_off_y       : full-frame origin of the pass input buffer
+///                             (finish: cur; V: mid rows; H: unused)
+///   in_w/in_h               : input buffer size (finish: cur; V: mid; H: unused)
+///   reserved0               : zero padding to 96 bytes (24 x u32)
+///
+/// The no-tile path is the degenerate region (0, 0, dst_w, frame rows), so
+/// both paths run the exact same shader with the same sampling coordinates.
 pub const WGSL_PARAMS_STRUCT : String =
   #|struct Params {
   #|  src_w : u32,
@@ -21,6 +31,15 @@ pub const WGSL_PARAMS_STRUCT : String =
   #|  w3 : u32,
   #|  w4 : u32,
   #|  w5 : u32,
+  #|  reg_x : u32,
+  #|  reg_y : u32,
+  #|  reg_w : u32,
+  #|  reg_h : u32,
+  #|  in_off_x : u32,
+  #|  in_off_y : u32,
+  #|  in_w : u32,
+  #|  in_h : u32,
+  #|  reserved0 : u32,
   #|};
   #|
 
@@ -58,7 +77,9 @@ pub const WGSL_COMMON_FNS : String =
   #|
 
 ///|
-/// Horizontal Lanczos3 pass: (src_w, src_h) -> (dst_w, src_h).
+/// Horizontal Lanczos3 pass. Input: full-frame source. Output region: columns
+/// [reg_x, reg_x+reg_w) of the resampled intermediate, rows [reg_y, reg_y+reg_h)
+/// (source rows, no vertical halo needed - rows are independent).
 pub fn wgsl_lanczos_h() -> String {
   let body =
     #|@group(0) @binding(0) var<uniform> params : Params;
@@ -67,14 +88,12 @@ pub fn wgsl_lanczos_h() -> String {
     #|
     #|@compute @workgroup_size(8, 8)
     #|fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    #|  let x = gid.x;
-    #|  let y = gid.y;
-    #|  let w = params.src_w;
-    #|  let h = params.src_h;
-    #|  let dw = params.dst_w;
-    #|  if (x >= dw || y >= h) {
+    #|  if (gid.x >= params.reg_w || gid.y >= params.reg_h) {
     #|    return;
     #|  }
+    #|  let x = params.reg_x + gid.x;
+    #|  let y = params.reg_y + gid.y;
+    #|  let w = params.src_w;
     #|  let scale = f32(params.scale_num) / f32(params.scale_den);
     #|  let cx = (f32(x) + 0.5) / scale - 0.5;
     #|  let base = i32(floor(cx));
@@ -91,7 +110,7 @@ pub fn wgsl_lanczos_h() -> String {
     #|  if (abs(wsum) > 1e-6) {
     #|    acc = acc / wsum;
     #|  }
-    #|  dst[u32(y) * dw + x] = pack(acc);
+    #|  dst[(y - params.reg_y) * params.reg_w + (x - params.reg_x)] = pack(acc);
     #|}
     #|
 
@@ -99,7 +118,11 @@ pub fn wgsl_lanczos_h() -> String {
 }
 
 ///|
-/// Vertical Lanczos3 pass: (dst_w, src_h) -> (dst_w, dst_h).
+/// Vertical Lanczos3 pass. Input: mid buffer holding rows
+/// [in_off_y, in_off_y+in_h) of the intermediate (full-frame columns
+/// [reg_x, reg_x+reg_w)). Output region: rows [reg_y, reg_y+reg_h) of the
+/// upscaled frame. Row taps clamp to the mid buffer extent, which carries a
+/// +/-3 halo so the clamped sampling matches the full-frame path exactly.
 pub fn wgsl_lanczos_v() -> String {
   let body =
     #|@group(0) @binding(0) var<uniform> params : Params;
@@ -108,31 +131,30 @@ pub fn wgsl_lanczos_v() -> String {
     #|
     #|@compute @workgroup_size(8, 8)
     #|fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    #|  let x = gid.x;
-    #|  let y = gid.y;
-    #|  let w = params.dst_w;
-    #|  let sh = params.src_h;
-    #|  let dh = params.dst_h;
-    #|  if (x >= w || y >= dh) {
+    #|  if (gid.x >= params.reg_w || gid.y >= params.reg_h) {
     #|    return;
     #|  }
+    #|  let x = params.reg_x + gid.x;
+    #|  let y = params.reg_y + gid.y;
     #|  let scale = f32(params.scale_num) / f32(params.scale_den);
     #|  let cy = (f32(y) + 0.5) / scale - 0.5;
     #|  let base = i32(floor(cy));
+    #|  let lo = i32(params.in_off_y);
+    #|  let hi = lo + i32(params.in_h) - 1;
     #|  var acc = vec3<f32>(0.0, 0.0, 0.0);
     #|  var wsum = 0.0;
     #|  for (var i = 0; i < 7; i = i + 1) {
     #|    let tap = base - 3 + i;
     #|    let weight = lanczos3(f32(tap) - cy);
-    #|    let sy = u32(min(max(tap, 0), i32(sh) - 1));
-    #|    let s = unpack(src[sy * w + x]);
+    #|    let sy = u32(min(max(tap, lo), hi) - lo);
+    #|    let s = unpack(src[sy * params.reg_w + (x - params.reg_x)]);
     #|    acc = acc + s * weight;
     #|    wsum = wsum + weight;
     #|  }
     #|  if (abs(wsum) > 1e-6) {
     #|    acc = acc / wsum;
     #|  }
-    #|  dst[u32(y) * w + x] = pack(acc);
+    #|  dst[(y - params.reg_y) * params.reg_w + (x - params.reg_x)] = pack(acc);
     #|}
     #|
 
@@ -141,10 +163,11 @@ pub fn wgsl_lanczos_v() -> String {
 
 ///|
 /// Final pass: edge-aware unsharp masking followed by temporal accumulation
-/// over a configurable causal window (1/3/5/7 frames). Every history frame is
-/// clamped to the current frame's 3x3 range to suppress ghosting. History
-/// slots beyond the available window carry weight 0, so sequence heads fall
-/// back to a smaller window instead of padding.
+/// over a configurable causal window (1/3/5/7 frames). Works on the output
+/// region [reg_x, reg_x+reg_w) x [reg_y, reg_y+reg_h); the cur buffer holds
+/// the same area plus a 1px halo (origin in_off_x/in_off_y, size in_w/in_h),
+/// so the 3x3 clamped sampling matches the full-frame path exactly. History
+/// and out buffers are full-frame (indexed by dst_w).
 pub fn wgsl_finish() -> String {
   let mut hist_body = ""
   for i in 0..<6 {
@@ -169,27 +192,32 @@ pub fn wgsl_finish() -> String {
     #|
     #|@compute @workgroup_size(8, 8)
     #|fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    #|  let x = gid.x;
-    #|  let y = gid.y;
-    #|  let w = params.dst_w;
-    #|  let h = params.dst_h;
-    #|  if (x >= w || y >= h) {
+    #|  if (gid.x >= params.reg_w || gid.y >= params.reg_h) {
     #|    return;
     #|  }
+    #|  let x = params.reg_x + gid.x;
+    #|  let y = params.reg_y + gid.y;
+    #|  let w = params.dst_w;
     #|  let idx = y * w + x;
-    #|  let xm = u32(max(i32(x) - 1, 0));
-    #|  let xp = u32(min(i32(x) + 1, i32(w) - 1));
-    #|  let ym = u32(max(i32(y) - 1, 0));
-    #|  let yp = u32(min(i32(y) + 1, i32(h) - 1));
-    #|  let l = unpack(cur[y * w + xm]);
-    #|  let r = unpack(cur[y * w + xp]);
-    #|  let t = unpack(cur[ym * w + x]);
-    #|  let b = unpack(cur[yp * w + x]);
-    #|  let tl = unpack(cur[ym * w + xm]);
-    #|  let tr = unpack(cur[ym * w + xp]);
-    #|  let bl = unpack(cur[yp * w + xm]);
-    #|  let br = unpack(cur[yp * w + xp]);
-    #|  let c = unpack(cur[idx]);
+    #|  let cw = i32(params.in_w);
+    #|  let ch = i32(params.in_h);
+    #|  let lx = i32(x) - i32(params.in_off_x);
+    #|  let ly = i32(y) - i32(params.in_off_y);
+    #|  let xm = u32(min(max(lx - 1, 0), cw - 1));
+    #|  let xp = u32(min(max(lx + 1, 0), cw - 1));
+    #|  let ym = u32(min(max(ly - 1, 0), ch - 1));
+    #|  let yp = u32(min(max(ly + 1, 0), ch - 1));
+    #|  let xc = u32(lx);
+    #|  let yc = u32(ly);
+    #|  let l = unpack(cur[yc * params.in_w + xm]);
+    #|  let r = unpack(cur[yc * params.in_w + xp]);
+    #|  let t = unpack(cur[ym * params.in_w + xc]);
+    #|  let b = unpack(cur[yp * params.in_w + xc]);
+    #|  let tl = unpack(cur[ym * params.in_w + xm]);
+    #|  let tr = unpack(cur[ym * params.in_w + xp]);
+    #|  let bl = unpack(cur[yp * params.in_w + xm]);
+    #|  let br = unpack(cur[yp * params.in_w + xp]);
+    #|  let c = unpack(cur[yc * params.in_w + xc]);
     #|
     #|  let blur = (tl + t * 2.0 + tr + l * 2.0 + c * 4.0 + r * 2.0 + bl + b * 2.0 + br) / 16.0;
     #|  let grad = (abs(l.x - r.x) + abs(l.y - r.y) + abs(l.z - r.z)

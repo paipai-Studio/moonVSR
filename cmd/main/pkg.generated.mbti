@@ -6,6 +6,16 @@ package "moonvsr/cmd/main"
 // Errors
 
 // Types and methods
+pub struct PipelineConfig {
+  model : String
+  engine : String
+  scale : Int32
+  sharpen : Double
+  temporal : Double
+  window : Int32
+  tile : Int32
+}
+
 type Processor
 
 // Type aliases

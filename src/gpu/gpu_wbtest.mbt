@@ -95,3 +95,27 @@ test "upscale options validate window choices" {
     inspect(rejected, content="true")
   }
 }
+
+///|
+test "upscale options validate tile choices" {
+  for tile in [0, 32, 64, 720, 2048] {
+    let options = UpscaleOptions::new(tile~)
+    let ok = try {
+      options.validate()
+      true
+    } catch {
+      _ => false
+    }
+    inspect(ok, content="true")
+  }
+  for tile in [1, 16, 31, 2049, 4096, -1] {
+    let options = UpscaleOptions::new(tile~)
+    let rejected = try {
+      options.validate()
+      false
+    } catch {
+      _ => true
+    }
+    inspect(rejected, content="true")
+  }
+}

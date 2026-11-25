@@ -10,6 +10,9 @@
 #   --start-frame <n> --end-frame <n>       process a frame range (inclusive, 0-based)
 #   --window 1|3|5|7                        temporal window size (FR-11, default 3;
 #                                           sequence heads shrink the window when history is short)
+#   --model default|fast                    operator preset (FR-12; fast = pure Lanczos3)
+#   --tile 0|<32..2048>                     tile edge in output pixels (FR-12, 0 = off)
+#   --config <file>                         load key = value pipeline config
 #   --skip-verify                            skip the output consistency check
 #
 # HDR (FR-06): HDR10 / HLG inputs are detected and reported explicitly; metadata
@@ -36,6 +39,9 @@ SCALE="$3"
 SHARPEN="${4:-0.6}"
 TEMPORAL="${5:-0.2}"
 WINDOW="3"
+MODEL="default"
+TILE="0"
+CONFIG=""
 AUDIO="all"
 START=""
 END=""
@@ -54,6 +60,9 @@ while [ $# -gt 0 ]; do
     --start-frame) START_FRAME="$2"; shift 2 ;;
     --end-frame) END_FRAME="$2"; shift 2 ;;
     --window) WINDOW="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --tile) TILE="$2"; shift 2 ;;
+    --config) CONFIG="$2"; shift 2 ;;
     --skip-verify) SKIP_VERIFY=1; shift ;;
     -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -236,9 +245,12 @@ else
   ffmpeg -v error -y -i "$IN" -pix_fmt rgb24 -vsync 0 -f image2 -c:v ppm "$WORK/in/frame_%06d.ppm"
 fi
 
-echo "[2/4] GPU super-resolution x$SCALE (sharpen=$SHARPEN temporal=$TEMPORAL window=$WINDOW) ..."
-"$BIN" upscale --in-dir "$WORK/in" --out-dir "$WORK/out" \
-  --scale "$SCALE" --sharpen "$SHARPEN" --temporal "$TEMPORAL" --window "$WINDOW"
+echo "[2/4] GPU super-resolution x$SCALE (sharpen=$SHARPEN temporal=$TEMPORAL window=$WINDOW model=$MODEL tile=$TILE) ..."
+GPU_ARGS=(--scale "$SCALE" --sharpen "$SHARPEN" --temporal "$TEMPORAL" --window "$WINDOW" --model "$MODEL" --tile "$TILE")
+if [ -n "$CONFIG" ]; then
+  GPU_ARGS+=(--config "$CONFIG")
+fi
+"$BIN" upscale --in-dir "$WORK/in" --out-dir "$WORK/out" "${GPU_ARGS[@]}"
 
 echo "[3/4] encoding $OUT (audio=$AUDIO) ..."
 AUDIO_MAP=()

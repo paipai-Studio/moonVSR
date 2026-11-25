@@ -36,6 +36,8 @@ pub fn source_center(Int32, Double) -> Double
 
 pub fn temporal_blend(Image, Image, Double) -> Image
 
+pub fn temporal_blend_window(Image, Array[Image], Array[Int32]) -> Image
+
 pub fn to_byte_from_double(Double) -> Byte
 
 pub fn upscale_horizontal(Image, Int32) -> Image

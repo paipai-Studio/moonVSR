@@ -15,7 +15,7 @@ typedef int (*available_fn)(void);
 typedef int (*name_fn)(char *, int);
 typedef int (*mem_fn)(void);
 typedef int (*process_fn)(const unsigned char *, int, int, unsigned char *,
-                          int, int, int, int);
+                          int, int, int, int, int, int);
 typedef void (*reset_fn)(void);
 typedef void (*shutdown_fn)(void);
 typedef const char *(*error_fn)(void);
@@ -130,12 +130,13 @@ int mbt_vsr_cuda_device_memory_mb(void) {
 
 int mbt_vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
                          unsigned char *dst, int scale, int sharpen_milli,
-                         int temporal_milli, int use_prev) {
+                         int temporal_milli, int window, int tile,
+                         int use_prev) {
   if (ensure_loaded() != 0) {
     return -3;
   }
   int rc = p_process(src, src_w, src_h, dst, scale, sharpen_milli,
-                     temporal_milli, use_prev);
+                     temporal_milli, window, tile, use_prev);
   if (rc != 0) {
     snprintf(g_err, sizeof(g_err), "%s", p_error());
   }

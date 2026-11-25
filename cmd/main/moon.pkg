@@ -4,6 +4,7 @@ import {
   "moonvsr/src/gpu",
   "moonbitlang/x/fs",
   "moonbitlang/core/env",
+  "moonbitlang/core/encoding/utf8",
 }
 
 pkgtype(kind: "executable")

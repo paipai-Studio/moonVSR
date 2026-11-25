@@ -1,6 +1,9 @@
 // moonVSR CUDA backend.
 // Three kernels mirror the WebGPU pipeline: horizontal Lanczos3 -> vertical
-// Lanczos3 -> edge-aware unsharp + temporal accumulation.
+// Lanczos3 -> edge-aware unsharp + temporal accumulation. Every kernel works
+// on a region (VsrRegion) in full-frame coordinates; tile = whole frame is the
+// degenerate region, so tiled and untiled runs share one code path and stay
+// pixel-exact.
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdio.h>
@@ -8,6 +11,17 @@
 
 #define VSR_TAPS 7
 #define VSR_MAX_HIST 6
+
+typedef struct VsrRegion {
+  int x;      // output region origin (full-frame coords)
+  int y;
+  int w;      // output region size (= dispatch grid extent = local width)
+  int h;
+  int off_x;  // input buffer origin (full-frame coords)
+  int off_y;
+  int in_w;   // input buffer size
+  int in_h;
+} VsrRegion;
 
 static uchar4 *g_src = nullptr;
 static uchar4 *g_mid = nullptr;
@@ -87,14 +101,18 @@ __device__ __forceinline__ int clamp_i(int v, int lo, int hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
+// Horizontal Lanczos3: full-frame source -> intermediate region
+// columns [x, x+w) x source rows [y, y+h) (rows are independent, no halo).
 __global__ void lanczos_h_kernel(const uchar4 *__restrict__ src,
-                                 uchar4 *__restrict__ dst, int src_w, int src_h,
-                                 int dst_w, float scale) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= dst_w || y >= src_h) {
+                                 uchar4 *__restrict__ dst, int src_w,
+                                 VsrRegion reg, float scale) {
+  int lx = blockIdx.x * blockDim.x + threadIdx.x;
+  int ly = blockIdx.y * blockDim.y + threadIdx.y;
+  if (lx >= reg.w || ly >= reg.h) {
     return;
   }
+  int x = reg.x + lx;
+  int y = reg.y + ly;
   float cx = (x + 0.5f) / scale - 0.5f;
   int base = (int)floorf(cx);
   float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f, wsum = 0.0f;
@@ -114,26 +132,32 @@ __global__ void lanczos_h_kernel(const uchar4 *__restrict__ src,
     acc_g /= wsum;
     acc_b /= wsum;
   }
-  dst[y * dst_w + x] = make_uchar4(quantize(acc_r), quantize(acc_g), quantize(acc_b), 255);
+  dst[ly * reg.w + lx] = make_uchar4(quantize(acc_r), quantize(acc_g), quantize(acc_b), 255);
 }
 
+// Vertical Lanczos3: intermediate rows [off_y, off_y+in_h) x columns
+// [x, x+w) -> output region rows [y, y+h). Row taps clamp to the mid extent,
+// which carries a +/-3 halo so sampling matches the full-frame path exactly.
 __global__ void lanczos_v_kernel(const uchar4 *__restrict__ src,
-                                 uchar4 *__restrict__ dst, int width, int src_h,
-                                 int dst_h, float scale) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= width || y >= dst_h) {
+                                 uchar4 *__restrict__ dst, VsrRegion reg,
+                                 float scale) {
+  int lx = blockIdx.x * blockDim.x + threadIdx.x;
+  int ly = blockIdx.y * blockDim.y + threadIdx.y;
+  if (lx >= reg.w || ly >= reg.h) {
     return;
   }
+  int y = reg.y + ly;
   float cy = (y + 0.5f) / scale - 0.5f;
   int base = (int)floorf(cy);
+  int lo = reg.off_y;
+  int hi = reg.off_y + reg.in_h - 1;
   float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f, wsum = 0.0f;
 #pragma unroll
   for (int i = 0; i < VSR_TAPS; ++i) {
     int tap = base - 3 + i;
     float w = lanczos3((float)tap - cy);
-    int sy = clamp_i(tap, 0, src_h - 1);
-    uchar4 c = src[sy * width + x];
+    int sy = clamp_i(tap, lo, hi) - lo;
+    uchar4 c = src[sy * reg.w + lx];
     acc_r += (float)c.x * w;
     acc_g += (float)c.y * w;
     acc_b += (float)c.z * w;
@@ -144,7 +168,7 @@ __global__ void lanczos_v_kernel(const uchar4 *__restrict__ src,
     acc_g /= wsum;
     acc_b /= wsum;
   }
-  dst[y * width + x] = make_uchar4(quantize(acc_r), quantize(acc_g), quantize(acc_b), 255);
+  dst[ly * reg.w + lx] = make_uchar4(quantize(acc_r), quantize(acc_g), quantize(acc_b), 255);
 }
 
 __device__ __forceinline__ uchar4 fetch(const uchar4 *buf, int x, int y, int w, int h) {
@@ -163,24 +187,34 @@ typedef struct VsrHistSet {
   int count;
 } VsrHistSet;
 
+// Final pass on output region [x, x+w) x [y, y+h). cur holds the same area
+// plus a 1px halo (origin off_x/off_y, size in_w/in_h), so the 3x3 clamped
+// sampling matches the full-frame path exactly. History and out buffers are
+// full-frame (pitch = frame width).
 __global__ void finish_kernel(const uchar4 *__restrict__ cur,
-                              uchar4 *__restrict__ out, int w, int h,
-                              float sharpen, VsrHistSet hist) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= w || y >= h) {
+                              uchar4 *__restrict__ out, int frame_w,
+                              float sharpen, VsrHistSet hist, VsrRegion reg) {
+  int lx = blockIdx.x * blockDim.x + threadIdx.x;
+  int ly = blockIdx.y * blockDim.y + threadIdx.y;
+  if (lx >= reg.w || ly >= reg.h) {
     return;
   }
-  int idx = y * w + x;
-  float3 c = as_float3(cur[idx]);
-  float3 l = as_float3(fetch(cur, x - 1, y, w, h));
-  float3 r = as_float3(fetch(cur, x + 1, y, w, h));
-  float3 t = as_float3(fetch(cur, x, y - 1, w, h));
-  float3 b = as_float3(fetch(cur, x, y + 1, w, h));
-  float3 tl = as_float3(fetch(cur, x - 1, y - 1, w, h));
-  float3 tr = as_float3(fetch(cur, x + 1, y - 1, w, h));
-  float3 bl = as_float3(fetch(cur, x - 1, y + 1, w, h));
-  float3 br = as_float3(fetch(cur, x + 1, y + 1, w, h));
+  int x = reg.x + lx;
+  int y = reg.y + ly;
+  int idx = y * frame_w + x;
+  int cw = reg.in_w;
+  int ch = reg.in_h;
+  int cx = x - reg.off_x;
+  int cy = y - reg.off_y;
+  float3 c = as_float3(fetch(cur, cx, cy, cw, ch));
+  float3 l = as_float3(fetch(cur, cx - 1, cy, cw, ch));
+  float3 r = as_float3(fetch(cur, cx + 1, cy, cw, ch));
+  float3 t = as_float3(fetch(cur, cx, cy - 1, cw, ch));
+  float3 b = as_float3(fetch(cur, cx, cy + 1, cw, ch));
+  float3 tl = as_float3(fetch(cur, cx - 1, cy - 1, cw, ch));
+  float3 tr = as_float3(fetch(cur, cx + 1, cy - 1, cw, ch));
+  float3 bl = as_float3(fetch(cur, cx - 1, cy + 1, cw, ch));
+  float3 br = as_float3(fetch(cur, cx + 1, cy + 1, cw, ch));
 
   float3 blur;
   blur.x = (tl.x + t.x * 2.0f + tr.x + l.x * 2.0f + c.x * 4.0f + r.x * 2.0f + bl.x + b.x * 2.0f + br.x) / 16.0f;
@@ -270,7 +304,7 @@ void vsr_cuda_reset(void) { g_hist_count = 0; }
 // Returns 0 on success. `dst` must hold dst_w*dst_h*4 bytes.
 int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
                      unsigned char *dst, int scale, int sharpen_milli,
-                     int temporal_milli, int window, int use_prev) {
+                     int temporal_milli, int window, int tile, int use_prev) {
   if (src == nullptr || dst == nullptr || src_w <= 0 || src_h <= 0 || scale < 1) {
     snprintf(g_error, sizeof(g_error), "invalid argument");
     return -2;
@@ -279,18 +313,19 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
     snprintf(g_error, sizeof(g_error), "window must be one of 1/3/5/7");
     return -2;
   }
+  if (tile != 0 && (tile < 32 || tile > 2048)) {
+    snprintf(g_error, sizeof(g_error), "tile must be 0 (off) or within 32..2048");
+    return -2;
+  }
   if (ensure_stream() != 0) {
     return -1;
   }
   int dst_w = src_w * scale;
   int dst_h = src_h * scale;
   int src_px = src_w * src_h;
-  int mid_px = dst_w * src_h;
   int out_px = dst_w * dst_h;
 
   if (ensure_buf(&g_src, &g_src_px, src_px) != 0 ||
-      ensure_buf(&g_mid, &g_mid_px, mid_px) != 0 ||
-      ensure_buf(&g_cur, &g_cur_px, out_px) != 0 ||
       ensure_buf(&g_out, &g_out_px, out_px) != 0) {
     return -1;
   }
@@ -333,17 +368,53 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
     return -1;
   }
 
+  // FR-12 tile execution: tile = 0 means a single region covering the whole
+  // frame (identical math); otherwise the frame is processed tile by tile.
+  int tile_w = (tile <= 0) ? dst_w : (tile < dst_w ? tile : dst_w);
+  int tile_h = (tile <= 0) ? dst_h : (tile < dst_h ? tile : dst_h);
+  float sharpen = (float)sharpen_milli / 1000.0f;
+  float scale_f = (float)scale;
   dim3 block(8, 8);
-  dim3 grid_h((dst_w + 7) / 8, (src_h + 7) / 8);
-  lanczos_h_kernel<<<grid_h, block, 0, g_stream>>>(g_src, g_mid, src_w, src_h, dst_w,
-                                                   (float)scale);
-  dim3 grid_v((dst_w + 7) / 8, (dst_h + 7) / 8);
-  lanczos_v_kernel<<<grid_v, block, 0, g_stream>>>(g_mid, g_cur, dst_w, src_h, dst_h,
-                                                   (float)scale);
-  finish_kernel<<<grid_v, block, 0, g_stream>>>(g_cur, g_out, dst_w, dst_h,
-                                                (float)sharpen_milli / 1000.0f,
-                                                hist);
-  if (cudaGetLastError() != cudaSuccess) {
+  int launched = 0;
+
+  for (int cy0 = 0; cy0 < dst_h; cy0 += tile_h) {
+    int cy1 = cy0 + tile_h < dst_h ? cy0 + tile_h : dst_h;
+    for (int cx0 = 0; cx0 < dst_w; cx0 += tile_w) {
+      int cx1 = cx0 + tile_w < dst_w ? cx0 + tile_w : dst_w;
+      // Region plan (mirrors MoonBit TilePlan::build): 1px halo for the
+      // finish pass, +/-3 source-row halo for the vertical pass.
+      int ax0 = cx0 > 0 ? cx0 - 1 : 0;
+      int ay0 = cy0 > 0 ? cy0 - 1 : 0;
+      int ax1 = cx1 + 1 < dst_w ? cx1 + 1 : dst_w;
+      int ay1 = cy1 + 1 < dst_h ? cy1 + 1 : dst_h;
+      int my = (int)floor(((double)ay0 + 0.5) / scale_f - 0.5) - 3;
+      if (my < 0) {
+        my = 0;
+      }
+      int my1 = (int)floor(((double)ay1 - 0.5) / scale_f - 0.5) + 4;
+      if (my1 > src_h) {
+        my1 = src_h;
+      }
+      if (my1 <= my) {
+        my1 = my + 1;
+      }
+      VsrRegion reg_h = {ax0, my, ax1 - ax0, my1 - my, 0, 0, 0, 0};
+      VsrRegion reg_v = {ax0, ay0, ax1 - ax0, ay1 - ay0, 0, my, ax1 - ax0, my1 - my};
+      VsrRegion reg_f = {cx0, cy0, cx1 - cx0, cy1 - cy0, ax0, ay0, ax1 - ax0, ay1 - ay0};
+      if (ensure_buf(&g_mid, &g_mid_px, reg_h.w * reg_h.h) != 0 ||
+          ensure_buf(&g_cur, &g_cur_px, reg_v.w * reg_v.h) != 0) {
+        return -1;
+      }
+      dim3 grid_h((reg_h.w + 7) / 8, (reg_h.h + 7) / 8);
+      lanczos_h_kernel<<<grid_h, block, 0, g_stream>>>(g_src, g_mid, src_w, reg_h, scale_f);
+      dim3 grid_v((reg_v.w + 7) / 8, (reg_v.h + 7) / 8);
+      lanczos_v_kernel<<<grid_v, block, 0, g_stream>>>(g_mid, g_cur, reg_v, scale_f);
+      dim3 grid_f((reg_f.w + 7) / 8, (reg_f.h + 7) / 8);
+      finish_kernel<<<grid_f, block, 0, g_stream>>>(g_cur, g_out, dst_w, sharpen, hist, reg_f);
+      launched = 1;
+    }
+  }
+  if (launched && cudaGetLastError() != cudaSuccess) {
     set_error("kernel launch");
     return -1;
   }
