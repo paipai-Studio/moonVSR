@@ -12,6 +12,8 @@
 #   6. 音轨数量与时长一致
 #   7. 全片可解码且无解码错误
 #   8. 像素格式一致（不一致仅告警，不失败）
+#   9. HDR 元数据保留（源为 HDR10/HLG 时启用：色彩标签 + mastering display +
+#      light level 逐值一致，输出为 10bit；SDR 源跳过，不改变 8 项输出结构）
 #
 # 退出码：0 = PASS/WARN，1 = FAIL，2 = 参数/文件错误
 set -uo pipefail
@@ -59,6 +61,32 @@ cmp_float() {
   awk -v a="$1" -v b="$2" -v tol="$3" 'BEGIN { d = a - b; if (d < 0) d = -d; exit (d <= tol) ? 0 : 1 }'
 }
 
+side_data_flat() {
+  ffprobe -v error -select_streams v:0 -read_intervals '%+#5' \
+    -show_entries frame_side_data_list -of flat "$1" 2>/dev/null
+}
+
+has_sd() { [[ "$1" == *"$2"* ]]; }
+
+# 提取 flat 输出中第一组指定类型的 side data 的数值行（key=value）
+sd_values() {
+  echo "$1" | awk -v t="$2" '
+    /side_data_type=/ { if (seen) exit; collect = index($0, t) > 0; if (collect) seen = 1; next }
+    collect && /=/ { line = $0; sub(/^.*\./, "", line); print line }
+  '
+}
+
+# "a/b" rational / 整数 → 归一化浮点后排序
+norm_vals() {
+  awk '{
+    v = $0; sub(/^[^=]*=/, "", v); gsub(/"/, "", v)
+    if (v ~ /\//) { split(v, r, "/"); printf "%.4f\n", r[1] / r[2] }
+    else printf "%.4f\n", v + 0
+  }' | sort
+}
+
+cmp_sd() { [ "$(sd_values "$1" "$3" | norm_vals)" = "$(sd_values "$2" "$3" | norm_vals)" ]; }
+
 frame_count() {
   local f="$1" n
   # 以实际可解码帧为准：部分容器（AVI）的 header nb_frames 会多报 1 帧。
@@ -94,6 +122,14 @@ OUT_PIX="$(probe_v stream=pix_fmt "$OUT")"
 OUT_SAR="$(probe_v stream=sample_aspect_ratio "$OUT")"
 OUT_DAR="$(probe_v stream=display_aspect_ratio "$OUT")"
 OUT_FRAMES="$(frame_count "$OUT")"
+
+SRC_TRC="$(probe_v stream=color_transfer "$SRC")"
+SRC_PRIM="$(probe_v stream=color_primaries "$SRC")"
+SRC_CSPACE="$(probe_v stream=color_space "$SRC")"
+OUT_TRC="$(probe_v stream=color_transfer "$OUT")"
+OUT_PRIM="$(probe_v stream=color_primaries "$OUT")"
+OUT_CSPACE="$(probe_v stream=color_space "$OUT")"
+SRC_SD="$(side_data_flat "$SRC")"
 
 for v in "$SRC_W" "$SRC_H" "$OUT_W" "$OUT_H" "$SRC_DUR" "$OUT_DUR"; do
   if ! is_num "$v"; then
@@ -291,6 +327,31 @@ if [ "$SRC_PIX" = "$OUT_PIX" ]; then
   ok "pix_fmt" "$OUT_PIX"
 else
   wa "pix_fmt" "$OUT_PIX != $SRC_PIX"
+fi
+
+# 9. HDR 元数据保留（源为 HDR10/HLG 时启用；SDR 源跳过，保持 8 项结构）
+IS_HDR=0
+case "${SRC_TRC:-}" in smpte2084|arib-std-b67) IS_HDR=1 ;; esac
+if [ "$IS_HDR" = "1" ]; then
+  OUT_SD="$(side_data_flat "$OUT")"
+  hdr_bad=""
+  [ "${OUT_TRC:-}" != "${SRC_TRC:-}" ] && hdr_bad="transfer ${OUT_TRC:-none} != ${SRC_TRC}"
+  [ "${OUT_PRIM:-}" != "${SRC_PRIM:-}" ] && hdr_bad="${hdr_bad:+$hdr_bad; }primaries ${OUT_PRIM:-none} != ${SRC_PRIM}"
+  [ "${OUT_CSPACE:-}" != "${SRC_CSPACE:-}" ] && hdr_bad="${hdr_bad:+$hdr_bad; }colorspace ${OUT_CSPACE:-none} != ${SRC_CSPACE}"
+  case "${OUT_PIX}" in *10le) ;; *) hdr_bad="${hdr_bad:+$hdr_bad; }pix_fmt ${OUT_PIX} 非 10bit" ;; esac
+  MD_BAD=""
+  has_sd "$SRC_SD" "Mastering display metadata" && ! cmp_sd "$SRC_SD" "$OUT_SD" "Mastering display metadata" && MD_BAD="mastering display 数值不一致"
+  CLL_BAD=""
+  has_sd "$SRC_SD" "Content light level" && ! cmp_sd "$SRC_SD" "$OUT_SD" "Content light level" && CLL_BAD="light level 数值不一致"
+  if [ -z "$hdr_bad" ] && [ -z "$MD_BAD" ] && [ -z "$CLL_BAD" ]; then
+    ok "hdr metadata" "transfer=${OUT_TRC} primaries=${OUT_PRIM:-none} 10bit 输出，mastering/light 逐值一致"
+  else
+    detail=""
+    [ -n "$hdr_bad" ] && detail="$hdr_bad"
+    [ -n "$MD_BAD" ] && detail="${detail:+$detail; }$MD_BAD"
+    [ -n "$CLL_BAD" ] && detail="${detail:+$detail; }$CLL_BAD"
+    no "hdr metadata" "$detail"
+  fi
 fi
 
 TOTAL=$((pass + fail + warn))

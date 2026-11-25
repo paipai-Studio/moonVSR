@@ -156,6 +156,7 @@ tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9�
 tools/raw_matrix.sh               # FR-03 原始帧序列输入（YUV/RGB）
 tools/audio_matrix.sh             # FR-04 音轨透传/选择/音画同步
 tools/range_matrix.sh             # FR-05 指定时间区间/帧范围（起止帧误差 0）
+tools/hdr_matrix.sh               # FR-06 HDR10/HLG 元数据识别与保留（明确提示）
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -319,6 +320,42 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 --end 0.5
 | R08 | 起止倒置（负向） | — | 被拒绝 |
 
 实测 **FR-05：8/8 通过**（另验证单边界 `--start-frame 295` → 295..299），首末帧误差 0。样本位于 `fixtures/range/`。
+
+### HDR10 / HLG 元数据识别与保留（FR-06）
+
+管线开始时识别 HDR 输入并给出明确提示，不静默降级：
+
+```
+[hdr] input: HDR10 (transfer=smpte2084 primaries=bt2020 mastering-display=yes light-level=yes)
+[hdr] preserve: re-encode with libx265 10-bit; color tags + mastering display + light level carried over
+[hdr] note: internal upscale is 8-bit; 10-bit source round-trips 10->8->10 bit (curve & tags preserved, pixel precision limited)
+[hdr] WARNING: Dolby Vision detected (tag=dvh1) — DV RPU 动态元数据无法在重编码中保留，仅保留基础层与色彩标签
+```
+
+| 输入 | 提示 | 处理 |
+| --- | --- | --- |
+| HDR10（smpte2084 + mastering display / CLL） | `[hdr] input: HDR10 ...` | libx265 10-bit 重编码，色彩标签 + mastering display + CLL 逐值写回 |
+| HLG（arib-std-b67） | `[hdr] input: HLG ...` | libx265 10-bit 重编码，trc/primaries/colorspace + CLL 保留 |
+| Dolby Vision（dvh1/dvhe tag 或 DOVI side data） | `[hdr] WARNING` | 基础层 + 色彩标签保留，DV RPU 动态元数据明示不保留 |
+| HDR10+（side data） | `[hdr] WARNING` | 静态 HDR10 元数据保留，动态曲线明示不保留 |
+| SDR | `[hdr] input: SDR ...` | 原 libx264 8-bit 路径，行为不变 |
+| HDR 输入但 libx265 不可用 | `[hdr] ERROR ... refusing silent downgrade` | 明确报错退出（exit 2），不静默降级为 SDR |
+
+元数据读取与写回：色彩标签（stream `color_transfer/color_primaries/color_space`）与首帧 side data（`Mastering display metadata`、`Content light level`，扫描前 5 帧）从源读出，经 x265 `master-display` / `max-cll` 参数写入输出 SEI；`verify_video.sh` 对 HDR 源增加第 9 项校验（色彩标签 + 侧数据逐值一致 + 输出 10bit，SDR 源保持 8 项结构不变）。
+
+限制：超分帧缓冲固定 8bit，10bit 源按 10→8→10bit 往返（曲线与元数据保留，像素精度有限），管线明示该点。
+
+验收脚本 `tools/hdr_matrix.sh`（样本位于 `fixtures/hdr/`）实测：
+
+| 用例 | 场景 | 结果 |
+| --- | --- | --- |
+| H01 | HDR10 端到端（提示 + 元数据逐值保留） | PASS |
+| H02 | HLG 端到端（trc/CLL 保留） | PASS |
+| H03 | DV tag 样本（WARNING 明示，基础层保留） | PASS |
+| H04 | SDR 回归（8 项校验不变） | PASS |
+| H05 | HDR 输入无 libx265 → 明确拒绝 | PASS |
+
+实测 **FR-06：5/5 通过**。
 
 覆盖 PPM 往返、Lanczos 尺寸/常量色保持、单位缩放、时序钳制、PSNR，以及 CUDA/WebGPU 与 CPU 参考的数值一致性和 1×–4× 缩放。
 
