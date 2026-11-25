@@ -405,3 +405,165 @@ test "run infer rejects missing model and bad json (FR-20)" {
   }
   inspect(bad, content="true")
 }
+
+///|
+fn mw_dim_value(v : Int64) -> Bytes {
+  let w = @onnx.PbWriter::make()
+  w.write_varint_field(1, v)
+  w.finish()
+}
+
+///|
+fn mw_dim_param(p : String) -> Bytes {
+  let w = @onnx.PbWriter::make()
+  w.write_string_field(2, p)
+  w.finish()
+}
+
+///|
+fn mw_value_info(name : String, elem : Int64, dims : Array[Bytes]) -> Bytes {
+  let tensor = @onnx.PbWriter::make()
+  tensor.write_varint_field(1, elem)
+  let shape = @onnx.PbWriter::make()
+  for d in dims {
+    shape.write_bytes_field(1, d)
+  }
+  tensor.write_bytes_field(2, shape.finish())
+  let tp = @onnx.PbWriter::make()
+  tp.write_bytes_field(1, tensor.finish())
+  let vi = @onnx.PbWriter::make()
+  vi.write_string_field(1, name)
+  vi.write_bytes_field(2, tp.finish())
+  vi.finish()
+}
+
+///|
+/// Identity-graph ONNX model with NCHW [1,C,H,W] float IO; H/W dynamic
+/// unless static_out picks fixed [1,C,4,3] output dims.
+fn mw_identity_model(
+  ir : Int64,
+  elem : Int64,
+  in_c : Int64,
+  static_out : Bool,
+) -> Bytes {
+  let in_dims = [
+    mw_dim_value(1L),
+    mw_dim_value(in_c),
+    mw_dim_param("H"),
+    mw_dim_param("W"),
+  ]
+  let out_dims = if static_out {
+    [mw_dim_value(1L), mw_dim_value(in_c), mw_dim_value(4L), mw_dim_value(3L)]
+  } else {
+    in_dims
+  }
+  let node = @onnx.PbWriter::make()
+  node.write_string_field(1, "frame")
+  node.write_string_field(2, "upscaled")
+  node.write_string_field(4, "Identity")
+  let graph = @onnx.PbWriter::make()
+  graph.write_bytes_field(1, node.finish())
+  graph.write_string_field(2, "identity_vsr_test")
+  graph.write_bytes_field(11, mw_value_info("frame", elem, in_dims))
+  graph.write_bytes_field(12, mw_value_info("upscaled", elem, out_dims))
+  let w = @onnx.PbWriter::make()
+  w.write_varint_field(1, ir)
+  w.write_string_field(2, "moonvsr-cli-test")
+  w.write_varint_field(5, 1L)
+  w.write_bytes_field(7, graph.finish())
+  w.finish()
+}
+
+///|
+test "run infer via onnx identity model end-to-end (FR-21)" {
+  let dir = "/tmp/vsr_moonvsr_onnx_e2e"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let inp = dir + "/in.ppm"
+  let outp = dir + "/out.ppm"
+  let modelp = dir + "/m.onnx"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(6, 4))
+  @fs.write_bytes_to_file(modelp, mw_identity_model(8L, 1L, 3L, false))
+  run_infer(["moonvsr", "infer", "--in", inp, "--out", outp, "--model", modelp])
+  let payload = match read_output_bytes(outp) {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  inspect(ppm_plausible(payload, 6, 4), content="true")
+}
+
+///|
+test "run infer rejects onnx ir_version overflow (FR-21)" {
+  let dir = "/tmp/vsr_moonvsr_onnx_e2e"
+  let inp = dir + "/in_v.ppm"
+  let modelp = dir + "/newer.onnx"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(4, 4))
+  @fs.write_bytes_to_file(modelp, mw_identity_model(12L, 1L, 3L, false))
+  let failed = try {
+    ignore(
+      run_infer([
+        "moonvsr", "infer", "--in", inp, "--out", dir + "/n.ppm",
+        "--model", modelp,
+      ]),
+    )
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("ir_version 12 is newer than supported")
+    }
+  }
+  inspect(failed, content="true")
+}
+
+///|
+test "run infer rejects onnx input channel mismatch (FR-21)" {
+  let dir = "/tmp/vsr_moonvsr_onnx_e2e"
+  let inp = dir + "/in_c.ppm"
+  let modelp = dir + "/rgba.onnx"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(4, 4))
+  @fs.write_bytes_to_file(modelp, mw_identity_model(8L, 1L, 4L, false))
+  let failed = try {
+    ignore(
+      run_infer([
+        "moonvsr", "infer", "--in", inp, "--out", dir + "/n2.ppm",
+        "--model", modelp,
+      ]),
+    )
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("dim 1 declared 4, got 3")
+    }
+  }
+  inspect(failed, content="true")
+}
+
+///|
+test "run infer rejects onnx static output mismatch (FR-21)" {
+  let dir = "/tmp/vsr_moonvsr_onnx_e2e"
+  let inp = dir + "/in_o.ppm"
+  let modelp = dir + "/static.onnx"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(6, 4))
+  @fs.write_bytes_to_file(modelp, mw_identity_model(8L, 1L, 3L, true))
+  let failed = try {
+    ignore(
+      run_infer([
+        "moonvsr", "infer", "--in", inp, "--out", dir + "/n3.ppm",
+        "--model", modelp,
+      ]),
+    )
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("output \"upscaled\" dim 3 declared 3, got 6")
+    }
+  }
+  inspect(failed, content="true")
+}

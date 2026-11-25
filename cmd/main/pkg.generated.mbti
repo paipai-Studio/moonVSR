@@ -1,11 +1,23 @@
 // Generated using `moon info`, DON'T EDIT IT
 package "moonvsr/cmd/main"
 
+import {
+  "moonvsr/src/infer",
+}
+
 // Values
 
 // Errors
 
 // Types and methods
+pub struct ModelBinding {
+  adapter : &@infer.InferenceAdapter
+  handle : @infer.ModelHandle
+  input_name : String
+  nchw : Bool
+  detail : String
+}
+
 pub struct PipelineConfig {
   model : String
   engine : String

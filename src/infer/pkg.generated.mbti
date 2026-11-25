@@ -25,6 +25,7 @@ pub struct ModelHandle {
   name : String
   token : Int32
 }
+pub fn ModelHandle::make(String, String, Int32) -> Self
 
 pub struct SampleAdapter {
   released : @ref.Ref[Bool]
@@ -48,7 +49,7 @@ pub fn Tensor::shape(Self) -> String
 // Type aliases
 
 // Traits
-pub trait InferenceAdapter {
+pub(open) trait InferenceAdapter {
   fn load_model(Self, String) -> ModelHandle raise
   fn set_input(Self, ModelHandle, String, Tensor) -> Unit raise
   fn run(Self, ModelHandle) -> Array[Tensor] raise

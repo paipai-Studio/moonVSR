@@ -43,9 +43,13 @@ src/infer/      统一推理适配接口（FR-20）
   tensor.mbt        通用张量（[1,H,W,C] 帧布局）
   sample_model.mbt  示例 CPU 模型（JSON 权重，双线性 + 3x3 卷积）
   bridge.mbt        Image ↔ Tensor 桥接与单帧端到端驱动
-cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 走统一适配接口）
+src/onnx/       ONNX 模型加载（FR-21）
+  proto.mbt         最小 protobuf wire-format 读写器
+  model.mbt         ModelProto 解析 + 版本号/shape 自动校验
+  adapter.mbt       OnnxAdapter（统一接口实现）+ NCHW 桥接
+cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 按格式分发到适配器）
 tools/          demo、视频管线、运行监控、各 FR 验收矩阵脚本
-fixtures/       测试样本（fixtures/models/ 为 FR-20 示例模型文件）
+fixtures/       测试样本（fixtures/models/ 为 FR-20/21 示例模型文件）
 ```
 
 ## 构建
@@ -175,7 +179,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 77 个：core 21 + webgpu 6 + cuda 12 + main 24 + infer 14
+moon test --target native      # 单元测试 94 个：core 21 + webgpu 6 + cuda 12 + main 28 + infer 14 + onnx 13
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
@@ -192,6 +196,7 @@ tools/quality_matrix.sh           # FR-15 画质档位 speed/balanced/quality �
 tools/stability_matrix.sh         # FR-16 时域稳定性开关 anti-flicker 与主观对比样例
 tools/resume_matrix.sh            # FR-17 断点续跑（跳过完好帧/重放历史/输出一致）
 tools/infer_matrix.sh             # FR-20 统一推理适配接口接入示例模型端到端
+tools/onnx_matrix.sh              # FR-21 ONNX 加载与版本号/shape 自动校验
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -696,6 +701,55 @@ output  : out.ppm (32x24)
 | I10 | 负向：不支持模型格式 → 明确拒绝 | PASS |
 
 实测 **FR-20：10/10 通过**（CUDA 环境真机执行）。单元测试覆盖：Tensor 构造/索引/布局校验、模型 JSON 解析（合法/缺字段/越界 scale/坏 kernel/越界 mix/整数性）、trait 对象多态驱动、双线性参考值断言、恒等核平坦保持、释放语义（双释放 / 释放后调用 / 跨适配器句柄）、Image↔Tensor 往返零误差，以及 CLI 端到端（x2/x4 输出尺寸 + scale 不匹配拒绝）。
+
+### ONNX 模型加载与自动校验（FR-21）
+
+`src/onnx` 在 FR-20 统一推理适配接口上新增 ONNX 格式适配器，不依赖任何外部 protobuf/ONNX 库：`proto.mbt` 实现最小 protobuf wire-format 读写器（varint / fixed64 / length-delimited、边界与截断防护），`model.mbt` 按 ONNX ModelProto 规范解析所需字段（ir_version、producer、model_version、opset_import、graph 的 input/output ValueInfo），未知字段跳过以兼容更新版本的生产方。
+
+**模型版本号自动校验**：`ir_version` 必须落在 1..=11（超出上限提示"newer than supported"，0 提示"too old"），`model_version` 非负；版本元数据在加载后完整展示（含 opset 与 producer）。
+
+**输入/输出 shape 自动校验**（双层）：
+- 加载时：每个 ValueInfo 的 elem_type 必须受支持（FLOAT/UINT8/…/DOUBLE，STRING 拒绝）、rank 在 1..=8、静态维度必须为正、输入/输出名字唯一且非空；
+- 绑定/执行时：`set_input` 按声明的输入名字匹配（未知名字列出声明集合），rank 必须一致，静态维度精确相等，动态维度（dim_param）接受任意正数；`run` 对每个声明输出再做一次静态维度校验，不符即明确报错（含声明与实际 shape）。
+
+**其他格式通过适配器扩展**：`InferenceAdapter` 以 `pub(open) trait` 声明，跨包实现即新格式适配器；CLI 的 `infer` 命令按模型扩展名分发——`.onnx` 走 `OnnxAdapter`（NCHW 布局），其余走 FR-20 的 sample JSON 模型（NHWC），新格式只需增加一个分发分支。
+
+**图执行范围**：内置执行器支持 Identity 子集（恒等模型可端到端往返），遇到完整算子图时明确拒绝并提示接入 ONNX runtime 适配器——FR-21 的交付边界是加载 + 校验，执行交给专用后端。
+
+CLI（与 FR-20 同一命令，按格式自动分发）：
+
+```bash
+# ONNX 模型端到端（版本号/shape 自动校验，NCHW）
+main.exe infer --in in.ppm --out out.ppm --model fixtures/models/identity_nchw_v1.onnx
+```
+
+```
+input   : in.ppm (16x12)
+adapter : onnx loader (IR<=11, version + shape auto-validated, ops: Identity) (FR-21)
+model   : onnx ir_version 8 model_version 1 producer moonvsr-fixture/1.0 opset ai.onnx:18 | in frame [1,3,H,W] (FLOAT); out upscaled [1,3,H,W] (FLOAT) from fixtures/models/identity_nchw_v1.onnx
+infer   : set_input(frame [1,3,12,16]) -> run -> [1,3,12,16] in 0 ms
+output  : out.ppm (16x12)
+```
+
+测试模型 `fixtures/models/identity_nchw_v1.onnx` 由 `tools/make_onnx_fixture.py` 生成（纯手写 protobuf 编码，不依赖 `onnx` 包，支持 ir_version / 通道数 / 静态输出 / 算子 变体供负向用例使用）。
+
+验收脚本 `tools/onnx_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| X01 | 仓库 identity ONNX 端到端，版本号+shape 元数据可见 | PASS |
+| X02 | identity 模型输出与输入逐像素一致（byte-exact） | PASS |
+| X03 | 版本号校验：ir_version=12 → 拒绝 | PASS |
+| X04 | 版本号校验：ir_version=0 → 拒绝 | PASS |
+| X05 | 截断的 ONNX 文件 → protobuf 解析拒绝 | PASS |
+| X06 | 输入 shape 校验：声明 C=4 vs RGB 输入 → 拒绝 | PASS |
+| X07 | 输出 shape 校验：静态输出 [1,C,4,3] vs 16x12 输入 → 拒绝 | PASS |
+| X08 | 不支持算子（Conv）→ 提示接入 runtime 适配器 | PASS |
+| X09 | 适配器扩展回归：sample JSON 格式不受影响 | PASS |
+
+实测 **FR-21：9/9 通过**（CUDA 环境真机执行）。单元测试覆盖：varint 编解码往返（含 10 字节负数形式）、截断/垃圾字节拒绝、ModelProto 解析与元数据断言、版本号越界/负版本拒绝、加载期 shape 声明校验（负维度/不支持类型/rank 越界/无输入输出）、绑定期输入校验（未知名字/rank/静态维/动态维放行）、执行期输出 shape 校验、不支持算子拒绝、释放语义、NCHW 桥接往返，以及 CLI 端到端（identity 尺寸保持 + 版本溢出拒绝 + 通道不匹配拒绝 + 静态输出不匹配拒绝）。
+
+## 环境说明与限制
 
 ## 环境说明与限制
 

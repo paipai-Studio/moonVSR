@@ -9,6 +9,13 @@ pub struct ModelHandle {
 }
 
 ///|
+/// Public constructor so adapter packages (onnx, future runtimes) can mint
+/// handles for their own loaded models.
+pub fn ModelHandle::make(backend : String, name : String, token : Int32) -> ModelHandle {
+  { backend, name, token }
+}
+
+///|
 /// FR-20 unified inference adapter interface.
 ///
 /// Every inference backend (CUDA, WebGPU, CPU sample model, future ONNX/NNAPI
@@ -16,7 +23,7 @@ pub struct ModelHandle {
 /// touch backend-specific APIs. Lifecycle: `load_model` -> `set_input` (one
 /// or more named tensors) -> `run` -> `release_model`; `release` tears the
 /// whole adapter down. Any method after `release` must fail explicitly.
-pub trait InferenceAdapter {
+pub(open) trait InferenceAdapter {
   /// Load a model from `path` (backend-defined format) and return a handle.
   fn load_model(Self, String) -> ModelHandle raise
   /// Bind one named input tensor to the loaded model for the next run.

@@ -1,6 +1,7 @@
 import {
   "moonvsr/src/core",
   "moonvsr/src/infer",
+  "moonvsr/src/onnx",
   "moonvsr/src/cuda",
   "moonvsr/src/gpu",
   "moonbitlang/x/fs",

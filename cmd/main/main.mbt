@@ -15,10 +15,11 @@ fn usage() -> String {
     #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
     #|  bench [--width 320] [--height 180] [--scale 2] [--iters 10]
     #|  quality                                 print the FR-15 quality preset table
-    #|  infer --in <in.ppm> --out <out.ppm> --model <model.json> [--scale N]
+    #|  infer --in <in.ppm> --out <out.ppm> --model <model.json|model.onnx> [--scale N]
     #|                                          run the FR-20 unified inference adapter
     #|                                          interface (load -> set_input -> run ->
-    #|                                          release) with the sample CPU model
+    #|                                          release); FR-21 adds ONNX model loading
+    #|                                          with version + IO shape auto-validation
     #|
     #|quality presets (FR-15), applies to every upscale/bench command:
     #|  --quality speed|balanced|quality
@@ -1111,45 +1112,111 @@ fn run_bench(args : Array[String]) -> Unit raise {
 
 ///|
 /// FR-20: run one frame through the unified inference adapter interface
-/// (load_model -> set_input -> run -> release_model -> release) with the
-/// sample CPU model. The model JSON (see fixtures/models/) carries scale,
-/// 3x3 kernel and blend weight; --scale, when given, is checked against
-/// the actual model output size after inference.
+/// (load_model -> set_input -> run -> release_model -> release). FR-21
+/// extends this command with ONNX model files: the format is dispatched
+/// by extension here so new formats plug in as additional adapters.
+pub struct ModelBinding {
+  adapter : &@infer.InferenceAdapter
+  handle : @infer.ModelHandle
+  input_name : String
+  nchw : Bool
+  detail : String
+}
+
+///|
+fn path_is_onnx(path : String) -> Bool {
+  let n = path.length()
+  let suffix = ".onnx"
+  let m = suffix.length()
+  if n < m {
+    return false
+  }
+  let mut ok = true
+  for i in 0..<m {
+    if path.unsafe_get(n - m + i) != suffix.unsafe_get(i) {
+      ok = false
+    }
+  }
+  ok
+}
+
+///|
+/// Opens a model file through the matching adapter. ".onnx" goes to the
+/// ONNX loader (version + IO shape auto-validated, NCHW); other files use
+/// the FR-20 sample JSON model (NHWC).
+fn open_model_binding(path : String) -> ModelBinding raise {
+  if path_is_onnx(path) {
+    let concrete = @onnx.OnnxAdapter::create()
+    let adapter : &@infer.InferenceAdapter = concrete
+    let handle = adapter.load_model(path)
+    let summary = try! concrete.model_summary(handle)
+    let io = try! concrete.io_summary(handle)
+    let input_name = try! concrete.primary_input_name(handle)
+    {
+      adapter,
+      handle,
+      input_name,
+      nchw: true,
+      detail: "\{summary} | \{io}",
+    }
+  } else {
+    let concrete = @infer.SampleAdapter::create()
+    let adapter : &@infer.InferenceAdapter = concrete
+    let handle = adapter.load_model(path)
+    {
+      adapter,
+      handle,
+      input_name: @infer.SAMPLE_INPUT_NAME,
+      nchw: false,
+      detail: "\{handle.name} (moonvsr-sample-model)",
+    }
+  }
+}
+
+///|
+/// FR-20/21: infer command driver. The model JSON (see fixtures/models/)
+/// carries scale, 3x3 kernel and blend weight for the sample format; --scale,
+/// when given, is checked against the actual model output size after inference.
 fn run_infer(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in")
   let output = required_flag(args, "--out")
   let model_path = required_flag(args, "--model")
   let scale_flag = int_flag(args, "--scale", 0)
   let image = @core.parse_ppm(@fs.read_file(input))
-  let adapter : &@infer.InferenceAdapter = @infer.SampleAdapter::create()
+  let binding = open_model_binding(model_path)
   println("input   : \{input} (\{image.width}x\{image.height})")
-  println("adapter : " + adapter.describe())
-  let handle = adapter.load_model(model_path)
-  println("model   : \{handle.name} from \{model_path}")
+  println("adapter : " + binding.adapter.describe())
+  println("model   : \{binding.detail} from \{model_path}")
   let started = @env.now()
-  let result = @infer.infer_frame(
-    adapter,
-    handle,
-    image,
-    @infer.SAMPLE_INPUT_NAME,
-  )
+  let input_tensor = if binding.nchw {
+    @onnx.image_to_tensor_nchw(image)
+  } else {
+    @infer.image_to_tensor(image)
+  }
+  binding.adapter.set_input(binding.handle, binding.input_name, input_tensor)
+  let outputs = binding.adapter.run(binding.handle)
+  let result = if binding.nchw {
+    @onnx.tensor_to_image_nchw(outputs[0])
+  } else {
+    @infer.tensor_to_image(outputs[0])
+  }
   let elapsed = @env.now() - started
   if scale_flag > 0 && result.width != image.width * scale_flag {
     let mismatch = "--scale \{scale_flag} does not match the model output (\{image.width}x\{image.height} -> \{result.width}x\{result.height})"
     try {
-      adapter.release_model(handle)
+      binding.adapter.release_model(binding.handle)
     } catch {
       _ => ()
     }
     try {
-      adapter.release()
+      binding.adapter.release()
     } catch {
       _ => ()
     }
     raise Failure::Failure(mismatch)
   }
   println(
-    "infer   : set_input(\{@infer.SAMPLE_INPUT_NAME} [1,\{image.height},\{image.width},3]) -> run -> [1,\{result.height},\{result.width},3] in \{elapsed} ms",
+    "infer   : set_input(\{binding.input_name} \{input_tensor.shape()}) -> run -> \{outputs[0].shape()} in \{elapsed} ms",
   )
   let ppm = @core.encode_ppm(result)
   @fs.write_bytes_to_file(output, Bytes::from_array(ppm[:]))
@@ -1162,8 +1229,8 @@ fn run_infer(args : Array[String]) -> Unit raise {
     result.height.to_string() +
     ")",
   )
-  adapter.release_model(handle)
-  adapter.release()
+  binding.adapter.release_model(binding.handle)
+  binding.adapter.release()
 }
 
 ///|

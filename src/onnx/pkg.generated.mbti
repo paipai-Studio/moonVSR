@@ -1,0 +1,107 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonvsr/src/onnx"
+
+import {
+  "moonbitlang/core/ref",
+  "moonvsr/src/core",
+  "moonvsr/src/infer",
+}
+
+// Values
+pub const ONNX_MAX_IR_VERSION : Int64 = 11
+
+pub const ONNX_SUPPORTED_OPS : String = "Identity"
+
+pub const PB_WT_FIXED32 : Int32 = 5
+
+pub const PB_WT_FIXED64 : Int32 = 1
+
+pub const PB_WT_LEN : Int32 = 2
+
+pub const PB_WT_VARINT : Int32 = 0
+
+pub fn image_to_tensor_nchw(@core.Image) -> @infer.Tensor
+
+pub fn parse_onnx(Bytes) -> OnnxModel raise
+
+pub fn tensor_to_image_nchw(@infer.Tensor) -> @core.Image raise
+
+// Errors
+
+// Types and methods
+type LoadedOnnx
+
+pub struct OnnxAdapter {
+  released : @ref.Ref[Bool]
+  slots : @ref.Ref[Array[LoadedOnnx?]]
+}
+pub fn OnnxAdapter::create() -> Self
+pub fn OnnxAdapter::io_summary(Self, @infer.ModelHandle) -> String raise
+pub fn OnnxAdapter::model_summary(Self, @infer.ModelHandle) -> String raise
+pub fn OnnxAdapter::primary_input_name(Self, @infer.ModelHandle) -> String raise
+pub impl @infer.InferenceAdapter for OnnxAdapter
+
+pub struct OnnxDim {
+  value : Int64
+  param : String
+}
+pub fn OnnxDim::is_dynamic(Self) -> Bool
+
+pub struct OnnxGraph {
+  name : String
+  nodes : Array[OnnxNode]
+  inputs : Array[OnnxValueInfo]
+  outputs : Array[OnnxValueInfo]
+}
+
+pub struct OnnxModel {
+  ir_version : Int64
+  producer_name : String
+  producer_version : String
+  model_version : Int64
+  opsets : Array[(String, Int64)]
+  graph : OnnxGraph
+}
+pub fn OnnxModel::io_str(Self) -> String
+pub fn OnnxModel::summary(Self) -> String
+
+pub struct OnnxNode {
+  op_type : String
+  inputs : Array[String]
+  outputs : Array[String]
+}
+
+pub struct OnnxValueInfo {
+  name : String
+  elem_type : Int32
+  shape : Array[OnnxDim]
+}
+pub fn OnnxValueInfo::shape_str(Self) -> String
+
+pub struct PbReader {
+  data : Bytes
+  mut pos : Int32
+  limit : Int32
+}
+pub fn PbReader::at_end(Self) -> Bool
+pub fn PbReader::make(Bytes) -> Self
+pub fn PbReader::read_bytes(Self) -> BytesView raise
+pub fn PbReader::read_field_key(Self) -> (Int32, Int32) raise
+pub fn PbReader::read_fixed64(Self) -> Int64 raise
+pub fn PbReader::read_string(Self) -> String raise
+pub fn PbReader::read_sub(Self) -> Self raise
+pub fn PbReader::read_varint(Self) -> Int64 raise
+pub fn PbReader::skip_field(Self, Int32) -> Unit raise
+
+pub struct PbWriter {
+  mut buf : Bytes
+}
+pub fn PbWriter::finish(Self) -> Bytes
+pub fn PbWriter::make() -> Self
+pub fn PbWriter::write_bytes_field(Self, Int32, Bytes) -> Unit
+pub fn PbWriter::write_string_field(Self, Int32, String) -> Unit
+pub fn PbWriter::write_varint_field(Self, Int32, Int64) -> Unit
+
+// Type aliases
+
+// Traits
