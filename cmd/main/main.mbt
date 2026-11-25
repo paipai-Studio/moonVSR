@@ -9,6 +9,9 @@ fn usage() -> String {
     #|  upscale --in-dir <dir> --out-dir <dir>  process a numbered PPM frame sequence
     #|          [--scale 2] [--sharpen 0.6] [--temporal 0.2] [--quiet]
     #|          [--engine auto|cuda|webgpu]
+    #|  upscale --in-raw <frames> --raw-format <fmt> --width W --height H --out-dir <dir>
+    #|          <fmt>: rgb24|bgr24|rgba|bgra|yuv420p|yuv422p|yuv444p|nv12
+    #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
     #|  bench [--width 320] [--height 180] [--scale 2] [--iters 10]
     #|
     #|video pipeline: tools/ffmpeg_vsr.sh <in.mp4> <out.mp4> <scale>
@@ -207,6 +210,84 @@ fn run_probe() -> Unit raise {
 }
 
 ///|
+fn zero_pad(value : Int32, width : Int32) -> String {
+  let text = value.to_string()
+  let mut out = ""
+  let mut i = text.length()
+  while i < width {
+    out = out + "0"
+    i = i + 1
+  }
+  out + text
+}
+
+///|
+fn run_upscale_raw(args : Array[String]) -> Unit raise {
+  let input = required_flag(args, "--in-raw")
+  let output_dir = required_flag(args, "--out-dir")
+  let raw_name = required_flag(args, "--raw-format")
+  let raw = @core.RawFormat::from_name(raw_name)
+  let width = int_flag(args, "--width", 0)
+  let height = int_flag(args, "--height", 0)
+  if width <= 0 || height <= 0 {
+    raise Failure::Failure("--width and --height are required for raw input")
+  }
+  let scale = int_flag(args, "--scale", 2)
+  let sharpen = double_flag(args, "--sharpen", 0.6)
+  let temporal = double_flag(args, "--temporal", 0.0)
+  let limit = int_flag(args, "--limit", 0)
+  let matrix_name = match flag_value(args, "--color-matrix") {
+    Some(v) => v
+    None => "bt601"
+  }
+  let range_name = match flag_value(args, "--color-range") {
+    Some(v) => v
+    None => "limited"
+  }
+  let matrix = @core.ColorMatrix::from_name(matrix_name)
+  let range = @core.ColorRange::from_name(range_name)
+  let data = @fs.read_file(input)
+  let total = @core.raw_frame_count(raw, data, width, height)
+  let frame_size = raw.frame_size(width, height)
+  let count = if limit > 0 && limit < total { limit } else { total }
+  println(
+    "input   : \{input} (\{total} raw frames, \{width}x\{height}, scale x\{scale})",
+  )
+  println("raw     : \{raw_name} / matrix=\{matrix_name} / range=\{range_name}")
+  if !@fs.path_exists(output_dir) {
+    @fs.create_dir(output_dir)
+  }
+  let processor = create_processor(args)
+  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~)
+  let started = @env.now()
+  for i in 0..<count {
+    let frame_started = @env.now()
+    let frame = @core.decode_raw_frame(
+      raw,
+      data,
+      i * frame_size,
+      width,
+      height,
+      matrix,
+      range,
+    )
+    let result = processor.process(frame, options)
+    let ppm = @core.encode_ppm(result)
+    @fs.write_bytes_to_file(
+      output_dir + "/out_" + zero_pad(i, 6) + ".ppm",
+      Bytes::from_array(ppm[:]),
+    )
+    let frame_ms = @env.now() - frame_started
+    println("frame \{i + 1}/\{count} | \{frame_ms} ms | raw -> ppm")
+  }
+  let elapsed = @env.now() - started
+  println(
+    "summary : \{count} frames | total \{elapsed} ms | out \{output_dir}",
+  )
+  processor.release()
+}
+
+///|
 fn run_upscale(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in")
   let output = required_flag(args, "--out")
@@ -366,9 +447,13 @@ fn main {
     if command == "probe" {
       run_probe()
     } else if command == "upscale" {
-      match flag_value(args, "--in-dir") {
-        Some(_) => run_upscale_dir(args)
-        None => run_upscale(args)
+      match flag_value(args, "--in-raw") {
+        Some(_) => run_upscale_raw(args)
+        None =>
+          match flag_value(args, "--in-dir") {
+            Some(_) => run_upscale_dir(args)
+            None => run_upscale(args)
+          }
       }
     } else if command == "bench" {
       run_bench(args)

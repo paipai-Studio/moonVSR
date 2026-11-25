@@ -12,6 +12,8 @@ pub fn clamp_double(Double, Double, Double) -> Double
 
 pub fn copy_image(Image) -> Image
 
+pub fn decode_raw_frame(RawFormat, Bytes, Int32, Int32, Int32, ColorMatrix, ColorRange) -> Image raise
+
 pub fn encode_ppm(Image) -> Array[Byte]
 
 pub fn gaussian_blur_3(Image) -> Image
@@ -25,6 +27,8 @@ pub fn mse(Image, Image) -> Double raise
 pub fn parse_ppm(Bytes) -> Image raise
 
 pub fn psnr(Image, Image) -> Double raise
+
+pub fn raw_frame_count(RawFormat, Bytes, Int32, Int32) -> Int32 raise
 
 pub fn sharpen_edge_aware(Image, Double) -> Image
 
@@ -43,6 +47,18 @@ pub fn upscale_vertical(Image, Int32) -> Image
 // Errors
 
 // Types and methods
+pub enum ColorMatrix {
+  Bt601
+  Bt709
+}
+pub fn ColorMatrix::from_name(String) -> Self raise
+
+pub enum ColorRange {
+  Limited
+  Full
+}
+pub fn ColorRange::from_name(String) -> Self raise
+
 pub struct Image {
   width : Int32
   height : Int32
@@ -54,6 +70,20 @@ pub fn Image::pixel_offset(Self, Int32, Int32) -> Int32
 pub fn Image::sample_clamped(Self, Int32, Int32) -> (Double, Double, Double)
 pub fn Image::set_rgb(Self, Int32, Int32, Int32, Int32, Int32) -> Unit
 pub fn Image::to_rgba_bytes(Self) -> Bytes
+
+pub enum RawFormat {
+  Rgb24
+  Bgr24
+  Rgba8
+  Bgra8
+  Yuv420p
+  Yuv422p
+  Yuv444p
+  Nv12
+}
+pub fn RawFormat::frame_size(Self, Int32, Int32) -> Int32 raise
+pub fn RawFormat::from_name(String) -> Self raise
+pub fn RawFormat::is_yuv(Self) -> Bool
 
 // Type aliases
 

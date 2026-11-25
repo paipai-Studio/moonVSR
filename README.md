@@ -153,6 +153,7 @@ moon test --target native      # 单元测试 16 个：core 9 + webgpu 3 + cuda 
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
+tools/raw_matrix.sh               # FR-03 原始帧序列输入（YUV/RGB）
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -191,6 +192,32 @@ tools/container_matrix.sh --seconds 3  # 调试用短样本
 | WebM | VP9 / Opus | 300 | ok | PASS |
 
 实测 **FR-01：5/5 通过**。样本可随时删除后由脚本重新生成。
+
+### 原始帧序列输入（FR-03）
+
+CLI 原生支持 headerless 原始帧序列（不经过 ffmpeg 解码），直接读入并逐帧超分：
+
+```bash
+main.exe upscale --in-raw frames.yuv --raw-format yuv420p \
+    --width 320 --height 180 --out-dir out --scale 2 \
+    [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
+```
+
+支持格式：`rgb24`、`bgr24`、`rgba`、`bgra`、`yuv420p`、`yuv422p`、`yuv444p`、`nv12`（均为 8bit）。YUV→RGB 按 BT.601/BT.709 + limited/full range 转换（默认 BT.601 limited，与 ffmpeg 默认一致）；4:2:0/4:2:2 的色度按最近邻上采样，纯色区域无影响，高饱和细节边缘可能有轻微色度块状。
+
+验收脚本构造 10 帧已知图案（左上帧号编码块 + 9 个纯色块，含黑/白用于 range 检查），转成 8 种 raw 格式后走原生读取与超分，再校验帧序与颜色：
+
+| 格式 | 帧序 | 最大通道误差 |
+| --- | --- | --- |
+| rgb24 / bgr24 / rgba / bgra | ok | 0 |
+| yuv420p / yuv422p / yuv444p / nv12 | ok | 1 |
+
+实测 **FR-03：9/9**（8 个正向格式 + 1 个负向：把 rgb24 当 bgr24 解码必须被识别为颜色错误）。
+
+```bash
+tools/raw_matrix.sh
+tools/raw_matrix.sh --limit 3   # 调试
+```
 
 ### 编码支持矩阵（FR-02）
 
