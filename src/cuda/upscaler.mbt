@@ -20,6 +20,10 @@ extern "C" fn mbt_vsr_cuda_process(
   temporal_milli : Int32,
   window : Int32,
   tile : Int32,
+  roi_x : Int32,
+  roi_y : Int32,
+  roi_w : Int32,
+  roi_h : Int32,
   use_prev : Int32,
 ) -> Int32 = "mbt_vsr_cuda_process"
 
@@ -116,6 +120,7 @@ pub fn CudaUpscaler::process(
   temporal : Double,
   window : Int32,
   tile : Int32,
+  roi : (Int32, Int32, Int32, Int32)?,
 ) -> @core.Image raise {
   let _ = self
   if scale < 1 || scale > 4 {
@@ -126,6 +131,20 @@ pub fn CudaUpscaler::process(
   }
   if tile != 0 && (tile < 32 || tile > 2048) {
     raise Failure::Failure("tile must be 0 (off) or within 32..2048")
+  }
+  let (roi_x, roi_y, roi_w, roi_h) = match roi {
+    Some((rx, ry, rw, rh)) => {
+      if rx < 0 || ry < 0 || rw <= 0 || rh <= 0 {
+        raise Failure::Failure("roi must be x,y,w,h with x,y >= 0 and w,h > 0")
+      }
+      if rx + rw > frame.width || ry + rh > frame.height {
+        raise Failure::Failure(
+          "roi must be within the input frame (\{frame.width}x\{frame.height})",
+        )
+      }
+      (rx, ry, rw, rh)
+    }
+    None => (0, 0, 0, 0)
   }
   let dst_w = frame.width * scale
   let dst_h = frame.height * scale
@@ -141,6 +160,10 @@ pub fn CudaUpscaler::process(
     to_milli(temporal, 900),
     window,
     tile,
+    roi_x,
+    roi_y,
+    roi_w,
+    roi_h,
     1,
   )
   if rc != 0 {

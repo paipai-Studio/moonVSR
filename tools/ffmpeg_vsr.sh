@@ -12,6 +12,8 @@
 #                                           sequence heads shrink the window when history is short)
 #   --model default|fast                    operator preset (FR-12; fast = pure Lanczos3)
 #   --tile 0|<32..2048>                     tile edge in output pixels (FR-12, 0 = off)
+#   --roi x,y,w,h                           region of interest in source pixels (FR-14);
+#                                           ROI is super-resolved, rest keeps un-enhanced content
 #   --config <file>                         load key = value pipeline config
 #   --skip-verify                            skip the output consistency check
 #
@@ -41,6 +43,7 @@ TEMPORAL="${5:-0.2}"
 WINDOW="3"
 MODEL="default"
 TILE="0"
+ROI=""
 CONFIG=""
 AUDIO="all"
 START=""
@@ -62,6 +65,7 @@ while [ $# -gt 0 ]; do
     --window) WINDOW="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     --tile) TILE="$2"; shift 2 ;;
+    --roi) ROI="$2"; shift 2 ;;
     --config) CONFIG="$2"; shift 2 ;;
     --skip-verify) SKIP_VERIFY=1; shift ;;
     -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
@@ -245,8 +249,11 @@ else
   ffmpeg -v error -y -i "$IN" -pix_fmt rgb24 -vsync 0 -f image2 -c:v ppm "$WORK/in/frame_%06d.ppm"
 fi
 
-echo "[2/4] GPU super-resolution x$SCALE (sharpen=$SHARPEN temporal=$TEMPORAL window=$WINDOW model=$MODEL tile=$TILE) ..."
+echo "[2/4] GPU super-resolution x$SCALE (sharpen=$SHARPEN temporal=$TEMPORAL window=$WINDOW model=$MODEL tile=$TILE${ROI:+ roi=$ROI}) ..."
 GPU_ARGS=(--scale "$SCALE" --sharpen "$SHARPEN" --temporal "$TEMPORAL" --window "$WINDOW" --model "$MODEL" --tile "$TILE")
+if [ -n "$ROI" ]; then
+  GPU_ARGS+=(--roi "$ROI")
+fi
 if [ -n "$CONFIG" ]; then
   GPU_ARGS+=(--config "$CONFIG")
 fi

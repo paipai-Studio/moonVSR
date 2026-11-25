@@ -73,6 +73,10 @@ main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --model fast --tile 256 --config-out effective.cfg   # 保存生效配置
 main.exe upscale --in-dir frames/ --out-dir out2/ --config effective.cfg  # 复现
 
+# ROI 区域超分（FR-14）：只增强指定区域，其余保持未增强内容
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+    --sharpen 0.6 --roi 40,30,240,120
+
 # 指定后端 / 基准测试
 main.exe upscale ... --engine webgpu
 main.exe bench --width 1280 --height 720 --scale 2 --iters 100 --engine cuda
@@ -166,6 +170,7 @@ tools/scale_matrix.sh             # FR-10 x2/x4 超分倍率与输出尺寸关�
 tools/window_matrix.sh            # FR-11 时序窗口 1/3/5/7 与边界收缩策略
 tools/config_matrix.sh            # FR-12 模型/tile/配置绑定与可复现
 tools/tile_matrix.sh              # FR-13 大分辨率 tile 推理不崩溃、拼接无缝
+tools/roi_matrix.sh               # FR-14 ROI 区域超分（ROI 外保持原始内容）
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -476,6 +481,38 @@ tools/run_monitored.sh main.exe upscale ... --tile 512   # 运行时采样显存
 | T06 | tile=2048 大 tile 边界（输出 4096 宽 → 2 列分块）跑通 | PASS |
 
 实测 **FR-13：6/6 通过**（超大图 8192×4608 输出，CUDA 后端真机执行）。
+
+### ROI 区域超分（FR-14）
+
+CLI `--roi x,y,w,h`（源坐标像素）只对指定区域执行完整超分管线；ROI 外画面保持原始内容（bilinear 平滑重采样、无锐化无时序），输出仍为整帧放大尺寸。ROI 内的 H/V 重采样以**整帧为采样上下文**（Lanczos 7-tap 跨 ROI 边界取源像素），因此边界内容对齐、过渡自然，不产生人为截断。
+
+```bash
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+    --sharpen 0.6 --roi 40,30,240,120          # 源坐标 x,y,w,h
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.3 --roi 40,30,240,120
+```
+
+- **ROI 内**：完整管线（Lanczos3 + 边缘锐化 + 时序融合），输出与全帧超分（无 ROI）对应区域**逐像素一致**（temporal=0 时，验收 R03）——ROI 模式不改变 ROI 内的结果。
+- **ROI 外**：bilinear 重采样（4-tap 连续插值，无块状），与 bilinear 参考实现逐像素吻合（maxdiff=0，验收 R02）——保持未增强画面。
+- **边界自然**：内容对齐 + bilinear 连续性，线性渐变图上 ROI 边界在内的全图相邻像素梯度连续（验收 R04）。
+- **正交组合**：ROI 区域内部仍可 tile 分块（R06：roi+tile 与 roi 整块 md5 一致）；时序窗口在 ROI 内生效（R07）；`--roi` 进入流水线配置（摘要行 `roi=x,y,w,h`、config 键 `roi`、config-out 回写、ffmpeg_vsr.sh 透传）。
+- **校验**：`x,y >= 0`、`w,h > 0`、ROI 必须在源帧内，越界/零宽/格式错误（段数 ≠ 4）均明确报错。
+
+验收脚本 `tools/roi_matrix.sh`（CUDA A16 真机）实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| R01 | roi=8,6,24,16 x2 → 全帧 128x72（尺寸不变） | PASS |
+| R02 | ROI 外像素 == bilinear 参考（maxdiff=0） | PASS |
+| R03 | ROI 内 == 全帧超分对应区域（maxdiff=0） | PASS |
+| R04 | 线性渐变 ROI 边界梯度连续（max diff h=2 v=2 ≤ 8） | PASS |
+| R05 | 负向：越界 / 零宽 / 3 段格式明确拒绝 | PASS |
+| R06 | roi+tile=32 与 roi 整块逐帧 md5 一致 | PASS |
+| R07 | ROI 内时序融合真实生效（帧 2 diff=8 > 0） | PASS |
+| R08 | 视频端到端 --roi（帧数/分辨率断言） | PASS |
+| R09 | config roi 键 + config-out 复现（md5 一致） | PASS |
+
+实测 **FR-14：11/11 通过**（CUDA 后端真机执行）。单元测试覆盖：validate roi 校验（非法值拒绝）、CUDA ROI 内与全帧逐像素一致（maxdiff=0）、ROI+tiles 与整块 ROI 一致（全帧 maxdiff=0）、越界/空 ROI 拒绝。
 
 FR-11 单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
 

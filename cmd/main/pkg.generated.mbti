@@ -14,6 +14,7 @@ pub struct PipelineConfig {
   temporal : Double
   window : Int32
   tile : Int32
+  roi : (Int32, Int32, Int32, Int32)?
 }
 
 type Processor

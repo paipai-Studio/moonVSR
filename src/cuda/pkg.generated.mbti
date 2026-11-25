@@ -18,7 +18,7 @@ pub fn CudaUpscaler::available() -> Bool
 pub fn CudaUpscaler::create() -> Self raise
 pub fn CudaUpscaler::describe(Self) -> String
 pub fn CudaUpscaler::last_error() -> String
-pub fn CudaUpscaler::process(Self, @core.Image, Int32, Double, Double, Int32, Int32) -> @core.Image raise
+pub fn CudaUpscaler::process(Self, @core.Image, Int32, Double, Double, Int32, Int32, (Int32, Int32, Int32, Int32)?) -> @core.Image raise
 pub fn CudaUpscaler::release(Self) -> Unit
 pub fn CudaUpscaler::reset_temporal(Self) -> Unit
 

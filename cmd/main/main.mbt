@@ -20,6 +20,9 @@ fn usage() -> String {
     #|                         unless given explicitly)
     #|  --tile 0|<32..2048>    tile edge in output pixels; 0 = whole frame (default).
     #|                         Tiled runs are pixel-exact with untiled ones.
+    #|  --roi x,y,w,h          region of interest in source pixels (FR-14): only the
+    #|                         ROI is super-resolved; the rest keeps its un-enhanced
+    #|                         content (bilinear resample), boundary stays natural
     #|  --config <file>        load key = value config (model, engine, scale, sharpen,
     #|                         temporal, window, tile); explicit flags win
     #|  --config-out <file>    save the effective pipeline config after the run
@@ -82,32 +85,35 @@ fn parse_double(s : String) -> Double raise {
     sign = -1.0
     i = 1
   }
-  let mut value = 0.0
+  // Collect all digits into one integer and divide once, so values like
+  // 0.3 round to the nearest double instead of accumulating 0.1 steps.
+  let mut digits = 0.0
+  let mut count = 0
+  let mut frac_len = 0
   let mut fractional = false
-  let mut scale = 1.0
-  let mut digits = 0
   while i < n {
     let c = s.unsafe_get(i).to_int()
     if c == 46 {
       fractional = true
     } else if c >= 48 && c <= 57 {
-      let d = (c - 48).to_double()
+      digits = digits * 10.0 + (c - 48).to_double()
       if fractional {
-        scale = scale * 0.1
-        value = value + d * scale
-      } else {
-        value = value * 10.0 + d
+        frac_len = frac_len + 1
       }
-      digits = digits + 1
+      count = count + 1
     } else {
       raise Failure::Failure("invalid number: " + s)
     }
     i = i + 1
   }
-  if digits == 0 {
+  if count == 0 {
     raise Failure::Failure("invalid number: " + s)
   }
-  value * sign
+  let mut divisor = 1.0
+  for _ in 0..<frac_len {
+    divisor = divisor * 10.0
+  }
+  digits / divisor * sign
 }
 
 ///|
@@ -222,6 +228,48 @@ fn parse_engine_name(name : String) -> String raise {
 }
 
 ///|
+/// Parses --roi / config "roi" values (FR-14): "x,y,w,h" in source pixels,
+/// or "off" to disable. Blank segments and bad counts are rejected.
+fn parse_roi(s : String) -> (Int32, Int32, Int32, Int32)? raise {
+  if s == "off" {
+    return None
+  }
+  let bytes = ascii_bytes(s)
+  let n = bytes.length()
+  let segs : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || bytes[i].to_int() == 44 {
+      let mut st = start
+      let mut e = i
+      while st < e && bytes[st].to_int() == 32 {
+        st = st + 1
+      }
+      while e > st && bytes[e - 1].to_int() == 32 {
+        e = e - 1
+      }
+      if e <= st {
+        raise Failure::Failure("roi must be x,y,w,h (source pixels) or off")
+      }
+      segs.push(@utf8.decode_lossy(bytes[st:e]))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if segs.length() != 4 {
+    raise Failure::Failure("roi must be x,y,w,h (source pixels) or off")
+  }
+  let x = parse_int(segs[0])
+  let y = parse_int(segs[1])
+  let w = parse_int(segs[2])
+  let h = parse_int(segs[3])
+  if x < 0 || y < 0 || w <= 0 || h <= 0 {
+    raise Failure::Failure("roi must be x,y,w,h with x,y >= 0 and w,h > 0")
+  }
+  Some((x, y, w, h))
+}
+
 /// Effective pipeline configuration (FR-12). Priority: explicit CLI flag >
 /// --config file entry > model preset default.
 pub struct PipelineConfig {
@@ -232,6 +280,7 @@ pub struct PipelineConfig {
   temporal : Double
   window : Int32
   tile : Int32
+  roi : (Int32, Int32, Int32, Int32)?
 }
 
 ///|
@@ -248,6 +297,7 @@ fn resolve_config(
   let mut temporal_set = false
   let mut window = 3
   let mut tile = 0
+  let mut roi : (Int32, Int32, Int32, Int32)? = None
   match flag_value(args, "--config") {
     Some(path) => {
       let data = @fs.read_file(path)
@@ -267,6 +317,7 @@ fn resolve_config(
           }
           "window" => window = parse_int(value)
           "tile" => tile = parse_int(value)
+          "roi" => roi = parse_roi(value)
           other => raise Failure::Failure("unknown config key: \{other}")
         }
       }
@@ -307,6 +358,10 @@ fn resolve_config(
     Some(v) => tile = parse_int(v)
     None => ()
   }
+  match flag_value(args, "--roi") {
+    Some(v) => roi = parse_roi(v)
+    None => ()
+  }
   if model == "fast" {
     if !sharpen_set {
       sharpen = 0.0
@@ -315,12 +370,16 @@ fn resolve_config(
       temporal = 0.0
     }
   }
-  { model, engine, scale, sharpen, temporal, window, tile }
+  { model, engine, scale, sharpen, temporal, window, tile, roi }
 }
 
 ///|
 fn PipelineConfig::summary(self : PipelineConfig) -> String {
-  "config  : model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} window=\{self.window} tile=\{self.tile}"
+  let roi_txt = match self.roi {
+    Some((rx, ry, rw, rh)) => "roi=\{rx},\{ry},\{rw},\{rh}"
+    None => "roi=off"
+  }
+  "config  : model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} window=\{self.window} tile=\{self.tile} \{roi_txt}"
 }
 
 ///|
@@ -334,6 +393,10 @@ fn ascii_bytes(text : String) -> Bytes {
 
 ///|
 fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
+  let roi_txt = match cfg.roi {
+    Some((rx, ry, rw, rh)) => "\{rx},\{ry},\{rw},\{rh}"
+    None => "off"
+  }
   let text = "# moonVSR pipeline config (FR-12)\n" +
     "model = \{cfg.model}\n" +
     "engine = \{cfg.engine}\n" +
@@ -341,7 +404,8 @@ fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
     "sharpen = \{cfg.sharpen}\n" +
     "temporal = \{cfg.temporal}\n" +
     "window = \{cfg.window}\n" +
-    "tile = \{cfg.tile}\n"
+    "tile = \{cfg.tile}\n" +
+    "roi = \{roi_txt}\n"
   @fs.write_bytes_to_file(path, ascii_bytes(text))
   println("config-out: \{path}")
 }
@@ -367,6 +431,7 @@ fn Processor::process(
         options.temporal,
         options.window,
         options.tile,
+        options.roi,
       )
     WebGpu(upscaler) => upscaler.process(image, options)
   }
@@ -485,6 +550,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     temporal=cfg.temporal,
     window=cfg.window,
     tile=cfg.tile,
+    roi=cfg.roi,
   )
   let started = @env.now()
   for i in 0..<count {
@@ -546,6 +612,7 @@ fn run_upscale(args : Array[String]) -> Unit raise {
       temporal=cfg.temporal,
       window=cfg.window,
       tile=cfg.tile,
+      roi=cfg.roi,
     ),
   )
   let elapsed = @env.now() - started
@@ -589,6 +656,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     temporal=cfg.temporal,
     window=cfg.window,
     tile=cfg.tile,
+    roi=cfg.roi,
   )
   println(cfg.summary())
   let quiet = match flag_value(args, "--quiet") {
@@ -668,6 +736,7 @@ fn run_bench(args : Array[String]) -> Unit raise {
     temporal=cfg.temporal,
     window=cfg.window,
     tile=cfg.tile,
+    roi=cfg.roi,
   )
   ignore(processor.process(frame, options))
   processor.reset_temporal()

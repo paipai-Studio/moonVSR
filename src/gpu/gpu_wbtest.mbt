@@ -119,3 +119,32 @@ test "upscale options validate tile choices" {
     inspect(rejected, content="true")
   }
 }
+
+///|
+test "upscale options validate roi choices" {
+  for roi in [Some((0, 0, 1, 1)), Some((5, 7, 64, 48))] {
+    let options = UpscaleOptions::new(roi~)
+    let ok = try {
+      options.validate()
+      true
+    } catch {
+      _ => false
+    }
+    inspect(ok, content="true")
+  }
+  for roi in [
+    Some((0, 0, 0, 8)),
+    Some((0, 0, 8, 0)),
+    Some((-1, 0, 8, 8)),
+    Some((0, -1, 8, 8)),
+  ] {
+    let options = UpscaleOptions::new(roi~)
+    let rejected = try {
+      options.validate()
+      false
+    } catch {
+      _ => true
+    }
+    inspect(rejected, content="true")
+  }
+}

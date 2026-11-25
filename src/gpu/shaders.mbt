@@ -162,6 +162,53 @@ pub fn wgsl_lanczos_v() -> String {
 }
 
 ///|
+/// Bilinear upscale for the ROI complement (FR-14): pixels outside the
+/// region of interest keep their un-enhanced content, smoothly resampled so
+/// the transition to the Lanczos/sharpened ROI stays natural (no blocky
+/// seam). Uses the same Params layout and bind layout as the H/V passes
+/// (uniform + src + dst); sampling stays in full-frame coordinates.
+pub fn wgsl_bilinear() -> String {
+  let body =
+    #|@group(0) @binding(0) var<uniform> params : Params;
+    #|@group(0) @binding(1) var<storage, read> src : array<u32>;
+    #|@group(0) @binding(2) var<storage, read_write> dst : array<u32>;
+    #|
+    #|@compute @workgroup_size(8, 8)
+    #|fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+    #|  if (gid.x >= params.reg_w || gid.y >= params.reg_h) {
+    #|    return;
+    #|  }
+    #|  let x = params.reg_x + gid.x;
+    #|  let y = params.reg_y + gid.y;
+    #|  let w = params.src_w;
+    #|  let h = params.src_h;
+    #|  let scale = f32(params.scale_num) / f32(params.scale_den);
+    #|  let cx = (f32(x) + 0.5) / scale - 0.5;
+    #|  let cy = (f32(y) + 0.5) / scale - 0.5;
+    #|  let x0 = i32(floor(cx));
+    #|  let y0 = i32(floor(cy));
+    #|  let fx = cx - f32(x0);
+    #|  let fy = cy - f32(y0);
+    #|  let x0c = u32(min(max(x0, 0), i32(w) - 1));
+    #|  let x1c = u32(min(max(x0 + 1, 0), i32(w) - 1));
+    #|  let y0c = u32(min(max(y0, 0), i32(h) - 1));
+    #|  let y1c = u32(min(max(y0 + 1, 0), i32(h) - 1));
+    #|  let p00 = unpack(src[y0c * w + x0c]);
+    #|  let p10 = unpack(src[y0c * w + x1c]);
+    #|  let p01 = unpack(src[y1c * w + x0c]);
+    #|  let p11 = unpack(src[y1c * w + x1c]);
+  #|  let v = p00 * ((1.0 - fx) * (1.0 - fy))
+  #|         + p10 * (fx * (1.0 - fy))
+  #|         + p01 * ((1.0 - fx) * fy)
+  #|         + p11 * (fx * fy);
+  #|  dst[u32(y) * params.dst_w + x] = pack(v);
+  #|}
+    #|
+
+  WGSL_PARAMS_STRUCT + WGSL_COMMON_FNS + body
+}
+
+///|
 /// Final pass: edge-aware unsharp masking followed by temporal accumulation
 /// over a configurable causal window (1/3/5/7 frames). Works on the output
 /// region [reg_x, reg_x+reg_w) x [reg_y, reg_y+reg_h); the cur buffer holds

@@ -10,7 +10,9 @@ import {
 // Values
 pub const WGSL_COMMON_FNS : String = "fn unpack(c : u32) -> vec3<f32> {\n  return vec3<f32>(\n    f32(c & 0xFFu),\n    f32((c >> 8u) & 0xFFu),\n    f32((c >> 16u) & 0xFFu),\n  );\n}\n\nfn pack(v : vec3<f32>) -> u32 {\n  let r = u32(clamp(v.x + 0.5, 0.0, 255.0));\n  let g = u32(clamp(v.y + 0.5, 0.0, 255.0));\n  let b = u32(clamp(v.z + 0.5, 0.0, 255.0));\n  return r | (g << 8u) | (b << 16u) | 0xFF000000u;\n}\n\nfn sinc(x : f32) -> f32 {\n  if (abs(x) < 1e-6) {\n    return 1.0;\n  }\n  let px = 3.141592653589793 * x;\n  return sin(px) / px;\n}\n\nfn lanczos3(d : f32) -> f32 {\n  if (abs(d) >= 3.0) {\n    return 0.0;\n  }\n  return sinc(d) * sinc(d / 3.0);\n}\n"
 
-pub const WGSL_PARAMS_STRUCT : String = "struct Params {\n  src_w : u32,\n  src_h : u32,\n  dst_w : u32,\n  dst_h : u32,\n  scale_num : u32,\n  scale_den : u32,\n  sharpen_milli : u32,\n  temporal_milli : u32,\n  hist_count : u32,\n  w0 : u32,\n  w1 : u32,\n  w2 : u32,\n  w3 : u32,\n  w4 : u32,\n  w5 : u32,\n  reg_x : u32,\n  reg_y : u32,\n  reg_w : u32,\n  reg_h : u32,\n  in_off_x : u32,\n  in_off_y : u32,\n  in_w : u32,\n  in_h : u32,\n  reserved0 : u32,\n  reserved1 : u32,\n};\n"
+pub const WGSL_PARAMS_STRUCT : String = "struct Params {\n  src_w : u32,\n  src_h : u32,\n  dst_w : u32,\n  dst_h : u32,\n  scale_num : u32,\n  scale_den : u32,\n  sharpen_milli : u32,\n  temporal_milli : u32,\n  hist_count : u32,\n  w0 : u32,\n  w1 : u32,\n  w2 : u32,\n  w3 : u32,\n  w4 : u32,\n  w5 : u32,\n  reg_x : u32,\n  reg_y : u32,\n  reg_w : u32,\n  reg_h : u32,\n  in_off_x : u32,\n  in_off_y : u32,\n  in_w : u32,\n  in_h : u32,\n  reserved0 : u32,\n};\n"
+
+pub fn wgsl_bilinear() -> String
 
 pub fn wgsl_finish() -> String
 
@@ -38,9 +40,11 @@ pub struct GpuUpscaler {
   pipeline_h : @wgpu_mbt.ComputePipeline
   pipeline_v : @wgpu_mbt.ComputePipeline
   pipeline_finish : @wgpu_mbt.ComputePipeline
+  pipeline_bilinear : @wgpu_mbt.ComputePipeline
   layout_h : @wgpu_mbt.BindGroupLayout
   layout_v : @wgpu_mbt.BindGroupLayout
   layout_finish : @wgpu_mbt.BindGroupLayout
+  layout_bilinear : @wgpu_mbt.BindGroupLayout
   history : @ref.Ref[Array[@core.Image]]
 }
 pub fn GpuUpscaler::create(GpuContext) -> Self raise
@@ -67,8 +71,9 @@ pub struct UpscaleOptions {
   temporal : Double
   window : Int32
   tile : Int32
+  roi : (Int32, Int32, Int32, Int32)?
 }
-pub fn UpscaleOptions::new(scale? : Int32, sharpen? : Double, temporal? : Double, window? : Int32, tile? : Int32) -> Self
+pub fn UpscaleOptions::new(scale? : Int32, sharpen? : Double, temporal? : Double, window? : Int32, tile? : Int32, roi? : (Int32, Int32, Int32, Int32)?) -> Self
 pub fn UpscaleOptions::validate(Self) -> Unit raise
 
 // Type aliases

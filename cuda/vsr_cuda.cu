@@ -179,6 +179,45 @@ __device__ __forceinline__ float3 as_float3(uchar4 c) {
   return make_float3((float)c.x, (float)c.y, (float)c.z);
 }
 
+// Bilinear upscale for the ROI complement (FR-14): untouched content is
+// smoothly resampled so the transition to the Lanczos/sharpened ROI stays
+// natural (no blocky seam). Region-based like every other pass; sampling
+// stays in full-frame coordinates.
+__global__ void bilinear_kernel(const uchar4 *__restrict__ src,
+                                uchar4 *__restrict__ dst, int src_w, int src_h,
+                                int frame_w, VsrRegion reg, float scale) {
+  int lx = blockIdx.x * blockDim.x + threadIdx.x;
+  int ly = blockIdx.y * blockDim.y + threadIdx.y;
+  if (lx >= reg.w || ly >= reg.h) {
+    return;
+  }
+  int x = reg.x + lx;
+  int y = reg.y + ly;
+  float cx = (x + 0.5f) / scale - 0.5f;
+  float cy = (y + 0.5f) / scale - 0.5f;
+  int x0 = (int)floorf(cx);
+  int y0 = (int)floorf(cy);
+  float fx = cx - (float)x0;
+  float fy = cy - (float)y0;
+  int x0c = clamp_i(x0, 0, src_w - 1);
+  int x1c = clamp_i(x0 + 1, 0, src_w - 1);
+  int y0c = clamp_i(y0, 0, src_h - 1);
+  int y1c = clamp_i(y0 + 1, 0, src_h - 1);
+  uchar4 p00 = src[y0c * src_w + x0c];
+  uchar4 p10 = src[y0c * src_w + x1c];
+  uchar4 p01 = src[y1c * src_w + x0c];
+  uchar4 p11 = src[y1c * src_w + x1c];
+  float w00 = (1.0f - fx) * (1.0f - fy);
+  float w10 = fx * (1.0f - fy);
+  float w01 = (1.0f - fx) * fy;
+  float w11 = fx * fy;
+  float3 v;
+  v.x = (float)p00.x * w00 + (float)p10.x * w10 + (float)p01.x * w01 + (float)p11.x * w11;
+  v.y = (float)p00.y * w00 + (float)p10.y * w10 + (float)p01.y * w01 + (float)p11.y * w11;
+  v.z = (float)p00.z * w00 + (float)p10.z * w10 + (float)p01.z * w01 + (float)p11.z * w11;
+  dst[y * frame_w + x] = make_uchar4(quantize(v.x), quantize(v.y), quantize(v.z), 255);
+}
+
 // Temporal window state passed by value (FR-11): slot 0 is the newest history
 // frame, weights are milli-precision triangular (newest heaviest).
 typedef struct VsrHistSet {
@@ -304,7 +343,8 @@ void vsr_cuda_reset(void) { g_hist_count = 0; }
 // Returns 0 on success. `dst` must hold dst_w*dst_h*4 bytes.
 int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
                      unsigned char *dst, int scale, int sharpen_milli,
-                     int temporal_milli, int window, int tile, int use_prev) {
+                     int temporal_milli, int window, int tile, int roi_x,
+                     int roi_y, int roi_w, int roi_h, int use_prev) {
   if (src == nullptr || dst == nullptr || src_w <= 0 || src_h <= 0 || scale < 1) {
     snprintf(g_error, sizeof(g_error), "invalid argument");
     return -2;
@@ -315,6 +355,13 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
   }
   if (tile != 0 && (tile < 32 || tile > 2048)) {
     snprintf(g_error, sizeof(g_error), "tile must be 0 (off) or within 32..2048");
+    return -2;
+  }
+  // FR-14: roi_w <= 0 disables ROI; otherwise the rectangle must be inside
+  // the source frame (mirrors MoonBit validation).
+  if (roi_w > 0 &&
+      (roi_x < 0 || roi_y < 0 || roi_x + roi_w > src_w || roi_y + roi_h > src_h)) {
+    snprintf(g_error, sizeof(g_error), "roi must be within the input frame");
     return -2;
   }
   if (ensure_stream() != 0) {
@@ -369,18 +416,31 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
   }
 
   // FR-12 tile execution: tile = 0 means a single region covering the whole
-  // frame (identical math); otherwise the frame is processed tile by tile.
-  int tile_w = (tile <= 0) ? dst_w : (tile < dst_w ? tile : dst_w);
-  int tile_h = (tile <= 0) ? dst_h : (tile < dst_h ? tile : dst_h);
+  // processing area (identical math); FR-14 limits the area to the ROI
+  // rectangle when one is given.
+  int area_x0 = 0;
+  int area_y0 = 0;
+  int area_x1 = dst_w;
+  int area_y1 = dst_h;
+  if (roi_w > 0) {
+    area_x0 = roi_x * scale;
+    area_y0 = roi_y * scale;
+    area_x1 = (roi_x + roi_w) * scale;
+    area_y1 = (roi_y + roi_h) * scale;
+  }
+  int area_w = area_x1 - area_x0;
+  int area_h = area_y1 - area_y0;
+  int tile_w = (tile <= 0) ? area_w : (tile < area_w ? tile : area_w);
+  int tile_h = (tile <= 0) ? area_h : (tile < area_h ? tile : area_h);
   float sharpen = (float)sharpen_milli / 1000.0f;
   float scale_f = (float)scale;
   dim3 block(8, 8);
   int launched = 0;
 
-  for (int cy0 = 0; cy0 < dst_h; cy0 += tile_h) {
-    int cy1 = cy0 + tile_h < dst_h ? cy0 + tile_h : dst_h;
-    for (int cx0 = 0; cx0 < dst_w; cx0 += tile_w) {
-      int cx1 = cx0 + tile_w < dst_w ? cx0 + tile_w : dst_w;
+  for (int cy0 = area_y0; cy0 < area_y1; cy0 += tile_h) {
+    int cy1 = cy0 + tile_h < area_y1 ? cy0 + tile_h : area_y1;
+    for (int cx0 = area_x0; cx0 < area_x1; cx0 += tile_w) {
+      int cx1 = cx0 + tile_w < area_x1 ? cx0 + tile_w : area_x1;
       // Region plan (mirrors MoonBit TilePlan::build): 1px halo for the
       // finish pass, +/-3 source-row halo for the vertical pass.
       int ax0 = cx0 > 0 ? cx0 - 1 : 0;
@@ -411,6 +471,31 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
       lanczos_v_kernel<<<grid_v, block, 0, g_stream>>>(g_mid, g_cur, reg_v, scale_f);
       dim3 grid_f((reg_f.w + 7) / 8, (reg_f.h + 7) / 8);
       finish_kernel<<<grid_f, block, 0, g_stream>>>(g_cur, g_out, dst_w, sharpen, hist, reg_f);
+      launched = 1;
+    }
+  }
+  // FR-14: fill the ROI complement with bilinear content (smooth, un-enhanced
+  // resampling of the untouched picture; 4 rectangles around the ROI).
+  if (roi_w > 0) {
+    int rects[4][4];
+    int n = 0;
+    if (area_y0 > 0) {
+      rects[n][0] = 0; rects[n][1] = 0; rects[n][2] = dst_w; rects[n][3] = area_y0; n++;
+    }
+    if (area_y1 < dst_h) {
+      rects[n][0] = 0; rects[n][1] = area_y1; rects[n][2] = dst_w; rects[n][3] = dst_h - area_y1; n++;
+    }
+    if (area_x0 > 0) {
+      rects[n][0] = 0; rects[n][1] = area_y0; rects[n][2] = area_x0; rects[n][3] = area_h; n++;
+    }
+    if (area_x1 < dst_w) {
+      rects[n][0] = area_x1; rects[n][1] = area_y0; rects[n][2] = dst_w - area_x1; rects[n][3] = area_h; n++;
+    }
+    for (int r = 0; r < n; ++r) {
+      VsrRegion reg_b = {rects[r][0], rects[r][1], rects[r][2], rects[r][3], 0, 0, 0, 0};
+      dim3 grid_b((reg_b.w + 7) / 8, (reg_b.h + 7) / 8);
+      bilinear_kernel<<<grid_b, block, 0, g_stream>>>(g_src, g_out, src_w, src_h,
+                                                      dst_w, reg_b, scale_f);
       launched = 1;
     }
   }

@@ -5,6 +5,7 @@ pub struct UpscaleOptions {
   temporal : Double
   window : Int32
   tile : Int32
+  roi : (Int32, Int32, Int32, Int32)?
 }
 
 ///|
@@ -14,8 +15,9 @@ pub fn UpscaleOptions::new(
   temporal~ : Double = 0.0,
   window~ : Int32 = 3,
   tile~ : Int32 = 0,
+  roi~ : (Int32, Int32, Int32, Int32)? = None,
 ) -> UpscaleOptions {
-  { scale, sharpen, temporal, window, tile, }
+  { scale, sharpen, temporal, window, tile, roi, }
 }
 
 ///|
@@ -35,6 +37,14 @@ pub fn UpscaleOptions::validate(self : UpscaleOptions) -> Unit raise {
   if self.tile != 0 && (self.tile < 32 || self.tile > 2048) {
     raise Failure::Failure("tile must be 0 (off) or within 32..2048")
   }
+  match self.roi {
+    Some((rx, ry, rw, rh)) => {
+      if rx < 0 || ry < 0 || rw <= 0 || rh <= 0 {
+        raise Failure::Failure("roi must be x,y,w,h with x,y >= 0 and w,h > 0")
+      }
+    }
+    None => ()
+  }
 }
 
 ///|
@@ -43,9 +53,11 @@ pub struct GpuUpscaler {
   pipeline_h : @wgpu.ComputePipeline
   pipeline_v : @wgpu.ComputePipeline
   pipeline_finish : @wgpu.ComputePipeline
+  pipeline_bilinear : @wgpu.ComputePipeline
   layout_h : @wgpu.BindGroupLayout
   layout_v : @wgpu.BindGroupLayout
   layout_finish : @wgpu.BindGroupLayout
+  layout_bilinear : @wgpu.BindGroupLayout
   history : Ref[Array[@core.Image]]
 }
 
@@ -123,14 +135,21 @@ pub fn GpuUpscaler::create(ctx : GpuContext) -> GpuUpscaler raise {
     wgsl_finish(),
     finish_layout(),
   )
+  let (pipeline_bilinear, layout_bilinear) = make_compute_pipeline(
+    ctx.device,
+    wgsl_bilinear(),
+    storage_layout(),
+  )
   {
     ctx,
     pipeline_h,
     pipeline_v,
     pipeline_finish,
+    pipeline_bilinear,
     layout_h,
     layout_v,
     layout_finish,
+    layout_bilinear,
     history: Ref(([] : Array[@core.Image])),
   }
 }
@@ -293,6 +312,26 @@ pub fn GpuUpscaler::process(
   let dst_w = frame.width * options.scale
   let dst_h = frame.height * options.scale
   let out_size = dst_w * dst_h * 4
+  // FR-14 region of interest: the pipeline runs only on the ROI rectangle
+  // while sampling still sees the full frame (Lanczos taps cross the ROI
+  // edge, so the boundary stays content-aligned and natural); the complement
+  // is filled with smooth bilinear content that keeps the untouched picture.
+  let (area_x0, area_y0, area_x1, area_y1) = match options.roi {
+    Some((rx, ry, rw, rh)) => {
+      if rx + rw > frame.width || ry + rh > frame.height {
+        raise Failure::Failure(
+          "roi must be within the input frame (\{frame.width}x\{frame.height})",
+        )
+      }
+      (
+        rx * options.scale,
+        ry * options.scale,
+        (rx + rw) * options.scale,
+        (ry + rh) * options.scale,
+      )
+    }
+    None => (0, 0, dst_w, dst_h)
+  }
   let storage = @wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_STORAGE)
 
   let src_buf = device.create_buffer_init(usage=storage, frame.to_rgba_bytes())
@@ -350,28 +389,31 @@ pub fn GpuUpscaler::process(
   let temporal_milli = milli(options.temporal, 0, 900)
 
   // FR-12 tile execution: tile = 0 means a single region covering the whole
-  // frame (identical math); otherwise the frame is processed tile by tile.
+  // processing area (identical math); otherwise the area is processed tile by
+  // tile. With FR-14 ROI the processing area is the ROI rectangle.
+  let area_w = area_x1 - area_x0
+  let area_h = area_y1 - area_y0
   let tile_w = if options.tile <= 0 {
-    dst_w
+    area_w
   } else {
-    min_i32(options.tile, dst_w)
+    min_i32(options.tile, area_w)
   }
   let tile_h = if options.tile <= 0 {
-    dst_h
+    area_h
   } else {
-    min_i32(options.tile, dst_h)
+    min_i32(options.tile, area_h)
   }
 
   let encoder = device.create_command_encoder()
   let pass = encoder.begin_compute_pass()
   let temporaries : Array[@wgpu.Buffer] = []
   let temp_binds : Array[@wgpu.BindGroup] = []
-  let mut cy0 = 0
-  while cy0 < dst_h {
-    let cy1 = min_i32(cy0 + tile_h, dst_h)
-    let mut cx0 = 0
-    while cx0 < dst_w {
-      let cx1 = min_i32(cx0 + tile_w, dst_w)
+  let mut cy0 = area_y0
+  while cy0 < area_y1 {
+    let cy1 = min_i32(cy0 + tile_h, area_y1)
+    let mut cx0 = area_x0
+    while cx0 < area_x1 {
+      let cx1 = min_i32(cx0 + tile_w, area_x1)
       let plan = TilePlan::build(
         cx0, cy0, cx1, cy1, dst_w, dst_h, frame.height, options.scale,
       )
@@ -505,6 +547,65 @@ pub fn GpuUpscaler::process(
     }
     cy0 = cy0 + tile_h
   }
+  // FR-14: fill the ROI complement with bilinear content (smooth, un-enhanced
+  // resampling of the untouched picture; 4 rectangles around the ROI).
+  match options.roi {
+    Some(_) => {
+      let rects : Array[(Int32, Int32, Int32, Int32)] = []
+      if area_y0 > 0 {
+        rects.push((0, 0, dst_w, area_y0))
+      }
+      if area_y1 < dst_h {
+        rects.push((0, area_y1, dst_w, dst_h - area_y1))
+      }
+      if area_x0 > 0 {
+        rects.push((0, area_y0, area_x0, area_h))
+      }
+      if area_x1 < dst_w {
+        rects.push((area_x1, area_y0, dst_w - area_x1, area_h))
+      }
+      for rect in rects {
+        let (bx, by, bw, bh) = rect
+        let params_b = device.create_buffer_init(
+          usage=@wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_UNIFORM),
+          pack_params(
+            frame.width,
+            frame.height,
+            dst_w,
+            dst_h,
+            options.scale,
+            sharpen_milli,
+            temporal_milli,
+            count,
+            bx,
+            by,
+            bw,
+            bh,
+            0,
+            0,
+            0,
+            0,
+            weights,
+          ),
+        )
+        let builder_b = @wgpu.BindGroupBuilder::new(max_entries=3UL)
+        check_bind(builder_b.add_buffer(0U, params_b), "b/params")
+        check_bind(builder_b.add_buffer(1U, src_buf), "b/src")
+        check_bind(builder_b.add_buffer(2U, out_buf), "b/out")
+        let bind_b = builder_b.finish(device, self.layout_bilinear)
+        pass.set_pipeline(self.pipeline_bilinear)
+        pass.set_bind_group0(bind_b)
+        pass.dispatch_workgroups(
+          workgroup_count(bw),
+          workgroup_count(bh),
+          1U,
+        )
+        temporaries.push(params_b)
+        temp_binds.push(bind_b)
+      }
+    }
+    None => ()
+  }
   pass.end()
   pass.release()
   encoder.copy_buffer_to_buffer(
@@ -565,8 +666,10 @@ pub fn GpuUpscaler::release(self : GpuUpscaler) -> Unit {
   self.pipeline_h.release()
   self.pipeline_v.release()
   self.pipeline_finish.release()
+  self.pipeline_bilinear.release()
   self.layout_h.release()
   self.layout_v.release()
   self.layout_finish.release()
+  self.layout_bilinear.release()
   self.ctx.release()
 }
