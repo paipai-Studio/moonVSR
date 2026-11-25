@@ -1,0 +1,27 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonvsr/src/cuda"
+
+import {
+  "moonvsr/src/core",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+pub struct CudaUpscaler {
+  device_name : String
+  vram_mb : Int32
+}
+pub fn CudaUpscaler::available() -> Bool
+pub fn CudaUpscaler::create() -> Self raise
+pub fn CudaUpscaler::describe(Self) -> String
+pub fn CudaUpscaler::last_error() -> String
+pub fn CudaUpscaler::process(Self, @core.Image, Int32, Double, Double) -> @core.Image raise
+pub fn CudaUpscaler::release(Self) -> Unit
+pub fn CudaUpscaler::reset_temporal(Self) -> Unit
+
+// Type aliases
+
+// Traits

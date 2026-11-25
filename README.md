@@ -1,2 +1,245 @@
 # moonVSR
-moonbit Video Super-Resolution 视频超分辨率
+
+基于 **MoonBit** 的 GPU 视频超分辨率工具。超分算子以 GPU compute 实现，MoonBit 负责管线编排、帧调度、参数打包与视频 IO，提供两个可切换的 GPU 后端：
+
+- **CUDA 后端**（默认优先）：NVIDIA GPU 上实测可用，生产路径；
+- **WebGPU 后端**：WGSL compute + `wgpu-native`，跨平台（Vulkan / Metal / D3D12，浏览器端可复用同一套着色器逻辑）。
+
+## 管线
+
+每帧经过三个 GPU compute pass：
+
+| pass | 内容 | 输入 → 输出 |
+| --- | --- | --- |
+| 1 | 水平 7-tap Lanczos3 重采样 | `W×H` → `sW×H` |
+| 2 | 垂直 7-tap Lanczos3 重采样 | `sW×H` → `sW×sH` |
+| 3 | 边缘感知 USM 锐化 + 时序融合 | `sW×sH` → `sW×sH` |
+
+- **边缘感知锐化**：3×3 高斯构造高频分量，按局部梯度幅值调制强度，平坦区不放大噪声。
+- **时序融合**：TAA 风格邻域钳制（上一帧 clamp 到当前帧 3×3 邻域范围）后指数混合，抑制闪烁与拖影。
+- 两个后端实现了同一套数学，**同一帧输出逐像素完全一致**（实测 maxdiff = 0）。
+
+## 目录结构
+
+```
+src/core/       纯 MoonBit 算法库（无 GPU 依赖）
+  image.mbt     RGBA8 图像（与 Bytes 零循环互转）
+  ppm.mbt       PPM(P6) 读写
+  lanczos.mbt   Lanczos3 核
+  resample.mbt  CPU 参考实现：上采样 / 锐化 / 时序融合
+  metrics.mbt   PSNR / 最大绝对误差
+src/cuda/       CUDA 后端
+  vsr_cuda_bridge.c  dlopen 运行时加载，缺少 CUDA 不影响启动
+  upscaler.mbt       MoonBit FFI 绑定与帧接口
+cuda/
+  vsr_cuda.cu         三个 CUDA kernel + 设备缓冲复用
+  build.sh            按 GPU 算力编译 libvsr_cuda.so
+src/gpu/        WebGPU 后端
+  shaders.mbt   三个 WGSL 着色器
+  context.mbt   Instance / Adapter / Device
+  upscaler.mbt  pipeline、bind group、回读
+cmd/main/       命令行入口（--engine auto|cuda|webgpu）
+tools/          demo、视频管线、运行监控脚本
+```
+
+## 构建
+
+```bash
+# 1) CUDA 后端（可选，但推荐；需要 nvcc）
+cuda/build.sh
+
+# 2) MoonBit 主程序
+moon build --target native --release
+```
+
+产物：`_build/native/release/build/cmd/main/main.exe`。CUDA 库在运行时按 `$VSR_CUDA_LIB` → `./cuda/build/` → `<项目根>/cuda/build/` 顺序查找；找不到时自动回退 WebGPU。
+
+## 用法
+
+```bash
+main.exe probe      # 查看 CUDA / WebGPU 设备状态
+```
+
+```bash
+# 单帧
+main.exe upscale --in in.ppm --out out.ppm --scale 2 --sharpen 0.6
+
+# 帧序列（时序融合跨帧生效）
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+    --sharpen 0.6 --temporal 0.2 --engine auto
+
+# 指定后端 / 基准测试
+main.exe upscale ... --engine webgpu
+main.exe bench --width 1280 --height 720 --scale 2 --iters 100 --engine cuda
+```
+
+`--engine`：`auto`（默认，CUDA 可用则用 CUDA）、`cuda`、`webgpu`。
+
+### 运行监控
+
+目录模式逐帧打印进度（帧号、单帧耗时、均值、ETA），结束输出 `summary`（avg/min/max/fps）。
+
+```bash
+# 运行的同时每秒采样 GPU 利用率/显存/功耗/温度和进程 CPU，结束汇总峰值
+tools/run_monitored.sh ./_build/native/release/build/cmd/main/main.exe \
+    bench --width 1280 --height 720 --scale 2 --iters 800 --engine cuda
+
+# 只看 GPU
+tools/gpu_watch.sh
+```
+
+### 输出一致性校验
+
+视频管线编码完成后会自动校验，不通过即以非零码退出（`SKIP_VERIFY=1` 可跳过）。也可单独使用：
+
+```bash
+tools/verify_video.sh source.mp4 output_2x.mp4 2
+```
+
+校验 8 项基本要素：帧数、帧率、时长（容差 `max(50ms, 1.5 帧)`）、分辨率（源 × scale）、画面宽高比、音轨数量与时长、全片解码错误、像素格式（不一致仅告警）。结果分 PASS / WARN / FAIL，退出码 `0`（通过）/ `1`（不通过）/ `2`（文件损坏或参数错误）。
+
+```
+  [PASS] frame count    30 == 30
+  [PASS] frame rate     30/1
+  [PASS] duration       1.000000s (delta 0.000s <= 0.050s)
+  [PASS] resolution     640x360 == 320x180 x2
+  [PASS] aspect ratio   ratio 1.777778 (SAR 1:1) ≈ 源 1.777778
+  [PASS] audio tracks   1 条，时长 delta <= 1s
+  [PASS] decode         全片解码无错误
+  [PASS] pix_fmt        yuv420p
+result  : PASS  (8 项通过, 0 项告警, 0 项失败)
+```
+
+已用异常样本验证可拦截：少 1 帧、分辨率偏差 2px、音轨丢失、文件截断。
+
+### 试运行 / 视频端到端
+
+```bash
+tools/demo.sh                  # 自动生成测试视频，对比双线性/双三次/moonVSR
+tools/demo.sh 4                # 4 倍
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
+```
+
+脚本流程（4 步）：`ffmpeg` 抽帧 → GPU 逐帧超分（同进程保持时序状态）→ `ffmpeg` 按原帧率重编码并保留音轨/SAR → 输出一致性校验。
+
+## 实测数据
+
+**CUDA 后端（NVIDIA A16, sm_86）**
+
+| 分辨率 | 缩放 | 帧耗时 | 帧率 | GPU 利用率 | 显存 | 功耗 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 320×180 → 640×360 | 2× | 2.65 ms | 377 fps | — | — | — |
+| 1280×720 → 2560×1440 | 2× | 9.4 ms | 106 fps | 峰值 70% | 124 MiB | 32 → 41.9 W |
+
+同期 WebGPU 后端只能落到 Mesa `llvmpipe`（软件 Vulkan），720p→1440p 为 396 ms/帧，CUDA 后端约 **42 倍**。
+
+**画质**（`testsrc2` 640×360 原始 → 降采样 320×180 → 2× 重建，30 帧平均）：
+
+| 方法 | PSNR | SSIM |
+| --- | --- | --- |
+| 双线性 | 28.16 dB | 0.9179 |
+| 双三次 | 29.25 dB | 0.9250 |
+| 本方案 Lanczos3（sharpen=0） | 29.21 dB | 0.9108 |
+| **本方案 Lanczos3 + 边缘锐化** | **30.35 dB** | 0.9142 |
+
+> SSIM 由 ffmpeg 在 YUV 域计算，对锐化敏感；PSNR 提升主要来自锐化与 Lanczos 核。
+
+**数值一致性**：CUDA 输出与独立 CPU 参考实现 PSNR ≈ 55.6 dB（maxdiff 3，f32 舍入级）；CUDA 与 WebGPU 后端输出 maxdiff = 0。
+
+## 测试
+
+```bash
+moon test --target native      # 单元测试 16 个：core 9 + webgpu 3 + cuda 4
+tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
+tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
+tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
+```
+
+`tools/test_cases.sh` 用例一览：
+
+| ID | 场景 | 期望 |
+| --- | --- | --- |
+| V01 | 正常输出（含音轨、SAR 正确） | exit 0 / 8 项 PASS |
+| V02 | 少 1 帧 | exit 1 / frame count |
+| V03 | 分辨率偏 2px | exit 1 / resolution |
+| V04 | 输出未放大（scale 不符） | exit 1 / resolution |
+| V05 | 帧率被改成 25 | exit 1 / frame rate（连带帧数、时长） |
+| V06 | 音轨丢失 | exit 1 / audio tracks |
+| V07 | 文件截断（moov 缺失） | exit 2 / metadata |
+| V08 | 不传 scale，自动推断倍率 | exit 0 |
+| E01 | 视频管线端到端（含自动校验） | exit 0 / PASS |
+| U01 | MoonBit 全部单元测试 | 16/16 |
+
+`--keep` 保留 fixture 与失败日志；失败用例会写 `fail_<ID>.log`。
+
+### 容器支持矩阵（FR-01）
+
+```bash
+tools/container_matrix.sh              # 生成 10s 样本 + 解码检查 + 完整超分管线
+tools/container_matrix.sh --decode-only
+tools/container_matrix.sh --seconds 3  # 调试用短样本
+```
+
+为每种容器生成 1 个 10 秒样本（320×180 / 30fps / 含音轨，保存在 `fixtures/containers/`），先做全片解码检查，再走「抽帧 → GPU 超分 → 重编码 → 一致性校验」全链路：
+
+| 容器 | 编码 | 帧数 | 解码 | 超分+校验 |
+| --- | --- | --- | --- | --- |
+| MP4 | H.264 / AAC | 300 | ok | PASS |
+| MOV | H.264 / AAC | 300 | ok | PASS |
+| MKV | H.264 / AAC | 300 | ok | PASS |
+| AVI | MPEG-4 / MP3 | 300 | ok | PASS |
+| WebM | VP9 / Opus | 300 | ok | PASS |
+
+实测 **FR-01：5/5 通过**。样本可随时删除后由脚本重新生成。
+
+### 编码支持矩阵（FR-02）
+
+```bash
+tools/codec_matrix.sh              # 生成样本 + 元数据断言 + 解码 + 超分
+tools/codec_matrix.sh --decode-only
+tools/codec_matrix.sh --seconds 3  # 调试用
+```
+
+每种编码生成 1 个 10 秒样本（分辨率/帧率刻意不同，避免「读死值」），断言 `codec / width / height / fps / pix_fmt / frames` 与生成参数完全一致：
+
+| 编码 | 样本 | 读取结果（宽高 / 帧率 / 像素格式 / 帧数） | 解码 | 超分+校验 |
+| --- | --- | --- | --- | --- |
+| H.264 | sample_h264.mp4 | 320×180 / 30-1 / yuv420p / 300 | ok | PASS |
+| H.265 / HEVC | sample_hevc.mp4 | 480×270 / 25-1 / yuv420p / 250 | ok | PASS |
+| VP9 | sample_vp9.webm | 640×360 / 24-1 / yuv420p / 240 | ok | PASS |
+| HEVC 10bit | sample_hevc10.mkv | 320×180 / 30-1 / yuv420p10le / 300 | ok | —（仅读取/解码） |
+
+实测 **FR-02：4/4 通过**。样本位于 `fixtures/codecs/`（约 2.2 MB）。
+
+元数据读取统一走 `tools/probe_video.sh`（`key=value` 或 `--json`），可直接被其他脚本/程序复用：
+
+```bash
+$ tools/probe_video.sh fixtures/codecs/sample_hevc.mp4
+file=fixtures/codecs/sample_hevc.mp4
+codec=hevc
+width=480
+height=270
+fps=25/1
+fps_value=25.000
+pix_fmt=yuv420p
+duration=10.000000
+frames=250
+audio=1
+```
+
+> 10bit 样本只验证「像素格式读取 + 解码」；超分帧缓冲固定 8bit，10bit 输入会被转换为 8bit 输出，因此不纳入输出一致性比对。
+
+该用例同时暴露并修复了三个跨容器兼容问题：
+
+- 重编码阶段的 `-shortest` 会在音频略短时截掉末尾视频帧 → 已移除，保证输出帧数严格等于输入；
+- AVI 容器 header 的 `nb_frames` 会虚报（301 vs 实际 300）→ 校验改用实际解码帧数 `nb_read_frames`；
+- Matroska/WebM 的视频/音频流没有 `stream duration` → 回退到容器时长比较。
+
+覆盖 PPM 往返、Lanczos 尺寸/常量色保持、单位缩放、时序钳制、PSNR，以及 CUDA/WebGPU 与 CPU 参考的数值一致性和 1×–4× 缩放。
+
+## 环境说明与限制
+
+- 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），所以 WebGPU 后端只能回退 `llvmpipe`；CUDA 路径可正常访问 GPU，是当前默认后端。
+- 输入为 PPM 序列，视频封装/解码由 ffmpeg 承担。
+- 时序融合未使用运动估计/光流，依赖邻域钳制抑制拖影。
+- 可扩展方向：批量帧/异步流水重叠 H2D-D2H、FP16 计算、把锐化与时序合并进垂直 pass、接入 ESPCN/FSRCNN 权重做 CNN 推理。

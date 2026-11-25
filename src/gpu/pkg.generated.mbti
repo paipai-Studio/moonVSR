@@ -1,0 +1,61 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonvsr/src/gpu"
+
+import {
+  "Milky2018/wgpu_mbt",
+  "moonbitlang/core/ref",
+  "moonvsr/src/core",
+}
+
+// Values
+pub const WGSL_COMMON_FNS : String = "fn unpack(c : u32) -> vec3<f32> {\n  return vec3<f32>(\n    f32(c & 0xFFu),\n    f32((c >> 8u) & 0xFFu),\n    f32((c >> 16u) & 0xFFu),\n  );\n}\n\nfn pack(v : vec3<f32>) -> u32 {\n  let r = u32(clamp(v.x + 0.5, 0.0, 255.0));\n  let g = u32(clamp(v.y + 0.5, 0.0, 255.0));\n  let b = u32(clamp(v.z + 0.5, 0.0, 255.0));\n  return r | (g << 8u) | (b << 16u) | 0xFF000000u;\n}\n\nfn sinc(x : f32) -> f32 {\n  if (abs(x) < 1e-6) {\n    return 1.0;\n  }\n  let px = 3.141592653589793 * x;\n  return sin(px) / px;\n}\n\nfn lanczos3(d : f32) -> f32 {\n  if (abs(d) >= 3.0) {\n    return 0.0;\n  }\n  return sinc(d) * sinc(d / 3.0);\n}\n"
+
+pub const WGSL_PARAMS_STRUCT : String = "struct Params {\n  src_w : u32,\n  src_h : u32,\n  dst_w : u32,\n  dst_h : u32,\n  scale_num : u32,\n  scale_den : u32,\n  sharpen_milli : u32,\n  temporal_milli : u32,\n};\n"
+
+pub fn wgsl_finish() -> String
+
+pub fn wgsl_lanczos_h() -> String
+
+pub fn wgsl_lanczos_v() -> String
+
+// Errors
+
+// Types and methods
+pub struct GpuContext {
+  instance : @wgpu_mbt.Instance
+  adapter : @wgpu_mbt.Adapter
+  device : @wgpu_mbt.Device
+  queue : @wgpu_mbt.Queue
+  adapter_name : String
+  backend_name : String
+}
+pub fn GpuContext::create() -> Self raise
+pub fn GpuContext::describe(Self) -> String
+pub fn GpuContext::release(Self) -> Unit
+
+pub struct GpuUpscaler {
+  ctx : GpuContext
+  pipeline_h : @wgpu_mbt.ComputePipeline
+  pipeline_v : @wgpu_mbt.ComputePipeline
+  pipeline_finish : @wgpu_mbt.ComputePipeline
+  layout_h : @wgpu_mbt.BindGroupLayout
+  layout_v : @wgpu_mbt.BindGroupLayout
+  layout_finish : @wgpu_mbt.BindGroupLayout
+  prev : @ref.Ref[@core.Image?]
+}
+pub fn GpuUpscaler::create(GpuContext) -> Self raise
+pub fn GpuUpscaler::process(Self, @core.Image, UpscaleOptions) -> @core.Image raise
+pub fn GpuUpscaler::release(Self) -> Unit
+pub fn GpuUpscaler::reset_temporal(Self) -> Unit
+
+pub struct UpscaleOptions {
+  scale : Int32
+  sharpen : Double
+  temporal : Double
+}
+pub fn UpscaleOptions::new(scale? : Int32, sharpen? : Double, temporal? : Double) -> Self
+pub fn UpscaleOptions::validate(Self) -> Unit raise
+
+// Type aliases
+
+// Traits

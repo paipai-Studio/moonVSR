@@ -1,0 +1,13 @@
+import {
+  "moonvsr/src/core",
+  "moonvsr/src/cuda",
+  "moonvsr/src/gpu",
+  "moonbitlang/x/fs",
+  "moonbitlang/core/env",
+}
+
+pkgtype(kind: "executable")
+
+options(
+  targets: { "main.mbt": [ "native" ] },
+)

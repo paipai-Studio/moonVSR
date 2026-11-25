@@ -1,0 +1,148 @@
+///|
+extern "C" fn mbt_vsr_cuda_available() -> Int32 = "mbt_vsr_cuda_available"
+
+///|
+#borrow(buf)
+extern "C" fn mbt_vsr_cuda_device_name(buf : Bytes, cap : Int32) -> Int32 = "mbt_vsr_cuda_device_name"
+
+///|
+extern "C" fn mbt_vsr_cuda_device_memory_mb() -> Int32 = "mbt_vsr_cuda_device_memory_mb"
+
+///|
+#borrow(src, dst)
+extern "C" fn mbt_vsr_cuda_process(
+  src : Bytes,
+  src_width : Int32,
+  src_height : Int32,
+  dst : Bytes,
+  scale : Int32,
+  sharpen_milli : Int32,
+  temporal_milli : Int32,
+  use_prev : Int32,
+) -> Int32 = "mbt_vsr_cuda_process"
+
+///|
+extern "C" fn mbt_vsr_cuda_reset() -> Unit = "mbt_vsr_cuda_reset"
+
+///|
+extern "C" fn mbt_vsr_cuda_shutdown() -> Unit = "mbt_vsr_cuda_shutdown"
+
+///|
+#borrow(buf)
+extern "C" fn mbt_vsr_cuda_error(buf : Bytes, cap : Int32) -> Int32 = "mbt_vsr_cuda_error"
+
+///|
+fn c_buffer_to_string(buf : Bytes) -> String {
+  let length = buf.length()
+  let mut n = 0
+  while n < length && buf[n] != b'\x00' {
+    n = n + 1
+  }
+  if n == 0 {
+    ""
+  } else {
+    @utf8.decode_lossy(buf[:n])
+  }
+}
+
+///|
+fn cuda_error_string() -> String {
+  let buf = Bytes::make(512, b'\x00')
+  ignore(mbt_vsr_cuda_error(buf, 512))
+  c_buffer_to_string(buf)
+}
+
+///|
+fn to_milli(value : Double, hi : Int32) -> Int32 {
+  let v = (value * 1000.0 + 0.5).to_int()
+  if v < 0 {
+    0
+  } else if v > hi {
+    hi
+  } else {
+    v
+  }
+}
+
+///|
+/// CUDA-backed super-resolution engine. GPU buffers live inside the native
+/// library and are reused across frames; temporal history is also kept there.
+pub struct CudaUpscaler {
+  device_name : String
+  vram_mb : Int32
+}
+
+///|
+pub fn CudaUpscaler::available() -> Bool {
+  mbt_vsr_cuda_available() != 0
+}
+
+///|
+pub fn CudaUpscaler::last_error() -> String {
+  cuda_error_string()
+}
+
+///|
+pub fn CudaUpscaler::create() -> CudaUpscaler raise {
+  if !CudaUpscaler::available() {
+    raise Failure::Failure(
+      "CUDA device is not available: " + cuda_error_string(),
+    )
+  }
+  let buf = Bytes::make(256, b'\x00')
+  let rc = mbt_vsr_cuda_device_name(buf, 256)
+  let name = if rc == 0 {
+    c_buffer_to_string(buf)
+  } else {
+    "unknown CUDA device"
+  }
+  let vram = mbt_vsr_cuda_device_memory_mb()
+  { device_name: name, vram_mb: if vram > 0 { vram } else { 0 }, }
+}
+
+///|
+pub fn CudaUpscaler::describe(self : CudaUpscaler) -> String {
+  "cuda / \{self.device_name} (\{self.vram_mb} MiB)"
+}
+
+///|
+pub fn CudaUpscaler::process(
+  self : CudaUpscaler,
+  frame : @core.Image,
+  scale : Int32,
+  sharpen : Double,
+  temporal : Double,
+) -> @core.Image raise {
+  let _ = self
+  if scale < 1 || scale > 4 {
+    raise Failure::Failure("scale must be within 1..4")
+  }
+  let dst_w = frame.width * scale
+  let dst_h = frame.height * scale
+  let src = frame.to_rgba_bytes()
+  let out = Bytes::make(dst_w * dst_h * 4, b'\x00')
+  let rc = mbt_vsr_cuda_process(
+    src,
+    frame.width,
+    frame.height,
+    out,
+    scale,
+    to_milli(sharpen, 1500),
+    to_milli(temporal, 900),
+    1,
+  )
+  if rc != 0 {
+    raise Failure::Failure("CUDA process failed: " + cuda_error_string())
+  }
+  @core.Image::from_rgba_bytes(dst_w, dst_h, out)
+}
+
+///|
+pub fn CudaUpscaler::reset_temporal(_self : CudaUpscaler) -> Unit {
+  mbt_vsr_cuda_reset()
+}
+
+///|
+pub fn CudaUpscaler::release(_self : CudaUpscaler) -> Unit {
+  mbt_vsr_cuda_shutdown()
+}

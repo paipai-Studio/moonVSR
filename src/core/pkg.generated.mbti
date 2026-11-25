@@ -1,0 +1,60 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonvsr/src/core"
+
+// Values
+pub const LANCZOS_A : Double = 3.0
+
+pub const LANCZOS_TAPS : Int32 = 7
+
+pub fn clamp_byte(Int32) -> Byte
+
+pub fn clamp_double(Double, Double, Double) -> Double
+
+pub fn copy_image(Image) -> Image
+
+pub fn encode_ppm(Image) -> Array[Byte]
+
+pub fn gaussian_blur_3(Image) -> Image
+
+pub fn lanczos3(Double) -> Double
+
+pub fn max_abs_diff(Image, Image) -> Int32 raise
+
+pub fn mse(Image, Image) -> Double raise
+
+pub fn parse_ppm(Bytes) -> Image raise
+
+pub fn psnr(Image, Image) -> Double raise
+
+pub fn sharpen_edge_aware(Image, Double) -> Image
+
+pub fn source_center(Int32, Double) -> Double
+
+pub fn temporal_blend(Image, Image, Double) -> Image
+
+pub fn to_byte_from_double(Double) -> Byte
+
+pub fn upscale_horizontal(Image, Int32) -> Image
+
+pub fn upscale_lanczos(Image, Int32) -> Image
+
+pub fn upscale_vertical(Image, Int32) -> Image
+
+// Errors
+
+// Types and methods
+pub struct Image {
+  width : Int32
+  height : Int32
+  pixels : Array[Byte]
+}
+pub fn Image::blank(Int32, Int32) -> Self
+pub fn Image::from_rgba_bytes(Int32, Int32, Bytes) -> Self
+pub fn Image::pixel_offset(Self, Int32, Int32) -> Int32
+pub fn Image::sample_clamped(Self, Int32, Int32) -> (Double, Double, Double)
+pub fn Image::set_rgb(Self, Int32, Int32, Int32, Int32, Int32) -> Unit
+pub fn Image::to_rgba_bytes(Self) -> Bytes
+
+// Type aliases
+
+// Traits

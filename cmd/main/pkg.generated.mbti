@@ -1,0 +1,13 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonvsr/cmd/main"
+
+// Values
+
+// Errors
+
+// Types and methods
+type Processor
+
+// Type aliases
+
+// Traits

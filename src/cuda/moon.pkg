@@ -1,0 +1,9 @@
+import {
+  "moonvsr/src/core",
+  "moonbitlang/core/encoding/utf8",
+}
+
+options(
+  "native-stub": [ "vsr_cuda_bridge.c" ],
+  targets: { "upscaler.mbt": [ "native" ] },
+)

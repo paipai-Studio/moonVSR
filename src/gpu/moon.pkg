@@ -1,0 +1,12 @@
+import {
+  "moonvsr/src/core",
+  "Milky2018/wgpu_mbt" @wgpu,
+}
+
+options(
+  targets: {
+    "context.mbt": [ "native" ],
+    "shaders.mbt": [ "native" ],
+    "upscaler.mbt": [ "native" ],
+  },
+)
