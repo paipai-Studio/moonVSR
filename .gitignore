@@ -26,6 +26,7 @@ release_demo_*.mp4
 
 # local tool data
 .codeartsdoer/
+.security/
 
 # CUDA build artifacts (rebuild with cuda/build.sh)
 cuda/build/
