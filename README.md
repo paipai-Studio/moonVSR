@@ -165,6 +165,7 @@ tools/hdr_matrix.sh               # FR-06 HDR10/HLG 元数据识别与保留（�
 tools/scale_matrix.sh             # FR-10 x2/x4 超分倍率与输出尺寸关系
 tools/window_matrix.sh            # FR-11 时序窗口 1/3/5/7 与边界收缩策略
 tools/config_matrix.sh            # FR-12 模型/tile/配置绑定与可复现
+tools/tile_matrix.sh              # FR-13 大分辨率 tile 推理不崩溃、拼接无缝
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -449,6 +450,32 @@ main.exe upscale ... --config pipeline.cfg --config-out effective.cfg
 实测 **FR-12：11/11 通过**（CUDA 后端真机执行）。
 
 FR-12 单元测试覆盖：tile 校验（合法/非法值）、配置解析（注释/空白/CRLF/缺 `=` 报错）、预设绑定（fast 强制零参数）、优先级（显式 > 配置文件 > 预设）、CUDA tiled 与 untiled 三帧序列逐像素一致（window 融合开启，17×13 奇数尺寸）。
+
+### 大分辨率分块推理与拼接无缝（FR-13）
+
+tile 推理（FR-12）在超大分辨率输入下防止显存/内存溢出：三个 GPU pass 区域化执行、中间缓冲按 tile 分配，采样保持全图坐标（finish 1px halo、垂直 pass ±3 源行 halo），因此 **tiled 输出与整帧输出逐像素一致——接缝在数学上不存在**，而不只是"视觉不明显"。配合历史槽按窗口收缩（FR-13：活跃槽数 = `max((window-1)/2, 1)`，窗口关闭时不再驻留 6 个整帧历史缓冲），大图时序窗口的显存占用随窗口线性可控。
+
+```bash
+# 大分辨率输入（如 4096x2304 x2 → 8192x4608）用 tile 分块，不崩溃且无接缝
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --sharpen 0.5 --tile 512
+tools/run_monitored.sh main.exe upscale ... --tile 512   # 运行时采样显存峰值
+```
+
+- **显存模型**：输入帧、输出帧与（时序开启时的）历史帧为整帧缓冲；`g_mid/g_cur` 中间缓冲与 WebGPU 侧同构缓冲按 tile 尺寸分配。`--tile 0`（整帧路径）适合中小分辨率；大分辨率用 `--tile 512..1024` 可把中间缓冲峰值降到 tile 尺寸级。输出帧本身必须整帧存在（CLI 接口约束），host 内存随输出分辨率线性增长。
+- **无缝保证**：跨 tile 边界的采样与整帧路径共享同一全图坐标与同一量化路径，逐像素一致（md5 级），历史帧读取同样按全图坐标——时序窗口开启时依然无缝。
+
+验收脚本 `tools/tile_matrix.sh`（CUDA A16 真机）实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| T01 | 2048×1152 x2 tile=512 跑通，尺寸/帧数正确（run_monitored 采样） | PASS |
+| T02 | 4096×2304 x2 → 8192×4608：tile=512 与 tile=0 逐帧 md5 一致 | PASS |
+| T03 | 线性渐变 512×512 x2 tile=128：全图相邻像素梯度连续（max diff h=1 v=1 ≤ 8，tile 边界在内） | PASS |
+| T04 | 2048×1152 ×3 帧 tile=512 + window=7 + temporal=0.4：跑通且时序生效 | PASS |
+| T05 | 时序参数下 tile=512 与 tile=0 逐帧 md5 一致（时序模式同样无缝） | PASS |
+| T06 | tile=2048 大 tile 边界（输出 4096 宽 → 2 列分块）跑通 | PASS |
+
+实测 **FR-13：6/6 通过**（超大图 8192×4608 输出，CUDA 后端真机执行）。
 
 FR-11 单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
 

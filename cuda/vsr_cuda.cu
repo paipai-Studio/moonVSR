@@ -429,10 +429,16 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
 
   // Rotate history: the finished frame becomes the newest slot (0); the
   // retired oldest slot's buffer is reused as next frame's output buffer.
-  // Pointer shuffle only — no device-to-device pixel copy.
-  uchar4 *retired = g_hist[VSR_MAX_HIST - 1];
-  int retired_cap = g_hist_cap[VSR_MAX_HIST - 1];
-  for (int i = VSR_MAX_HIST - 1; i > 0; --i) {
+  // Pointer shuffle only — no device-to-device pixel copy. FR-13: only
+  // max(half, 1) slots stay active so huge frames do not pin 6 full-frame
+  // buffers when the temporal window is small or off.
+  int hist_slots = half > 0 ? half : 1;
+  if (hist_slots > VSR_MAX_HIST) {
+    hist_slots = VSR_MAX_HIST;
+  }
+  uchar4 *retired = g_hist[hist_slots - 1];
+  int retired_cap = g_hist_cap[hist_slots - 1];
+  for (int i = hist_slots - 1; i > 0; --i) {
     g_hist[i] = g_hist[i - 1];
     g_hist_cap[i] = g_hist_cap[i - 1];
   }
@@ -440,7 +446,7 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
   g_hist_cap[0] = g_out_px;
   g_out = retired;
   g_out_px = retired_cap;
-  if (g_hist_count < VSR_MAX_HIST) {
+  if (g_hist_count < hist_slots) {
     g_hist_count += 1;
   }
   g_hist_w = dst_w;

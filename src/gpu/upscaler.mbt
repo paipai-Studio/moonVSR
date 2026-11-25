@@ -540,10 +540,13 @@ pub fn GpuUpscaler::process(
   }
   let result = @core.Image::from_rgba_bytes(dst_w, dst_h, data)
   self.history.val.push(result)
-  if self.history.val.length() > 6 {
+  // FR-13: only max(half, 1) history slots stay alive so huge frames do not
+  // pin 6 full-frame copies when the temporal window is small or off.
+  let hist_cap = max_i32(half, 1)
+  if self.history.val.length() > hist_cap {
     let old = self.history.val
     let trimmed : Array[@core.Image] = []
-    let start = old.length() - 6
+    let start = old.length() - hist_cap
     for i in start..<old.length() {
       trimmed.push(old[i])
     }
