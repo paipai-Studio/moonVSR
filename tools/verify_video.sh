@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 超分输出视频一致性校验：确认输出与源视频的「基本要素」一致。
 #
-#   tools/verify_video.sh <source> <output> [scale] [audio=all|none|0,1]
+#   tools/verify_video.sh <source> <output> [scale] [audio=all|none|0,1] [expected_frames]
 #
 # 校验项：
 #   1. 帧数一致（丢帧/重复帧）
@@ -25,6 +25,7 @@ SRC="$1"
 OUT="$2"
 SCALE_ARG="${3:-}"
 AUDIO_SEL="${4:-all}"
+EXPECT_FRAMES="${5:-}"
 
 for f in "$SRC" "$OUT"; do
   [ -f "$f" ] || { echo "file not found: $f" >&2; exit 2; }
@@ -129,8 +130,14 @@ echo "output  : $OUT"
 echo "          ${OUT_W}x${OUT_H}  ${OUT_FPS} fps  ${OUT_FRAMES} frames  ${OUT_DUR}s  ${OUT_PIX}  audio=${AUD_OUT_N}"
 echo "checks  :"
 
-# 1. 帧数
-if is_num "$SRC_FRAMES" && is_num "$OUT_FRAMES"; then
+# 1. 帧数（范围模式用期望帧数比对）
+if [ -n "$EXPECT_FRAMES" ]; then
+  if [ "$OUT_FRAMES" = "$EXPECT_FRAMES" ]; then
+    ok "frame count" "${OUT_FRAMES} == 期望 ${EXPECT_FRAMES}（范围模式）"
+  else
+    no "frame count" "${OUT_FRAMES} != 期望 ${EXPECT_FRAMES}（范围模式）"
+  fi
+elif is_num "$SRC_FRAMES" && is_num "$OUT_FRAMES"; then
   if [ "$SRC_FRAMES" = "$OUT_FRAMES" ]; then
     ok "frame count" "${OUT_FRAMES} == ${SRC_FRAMES}"
   else
@@ -158,7 +165,14 @@ fi
 # 3. 时长
 SRC_FPS_V="$(fps_val "${SRC_FPS:-25/1}")"
 TOL=$(awk -v f="$SRC_FPS_V" 'BEGIN { t = 1.5 / f; if (t < 0.05) t = 0.05; printf "%.3f", t }')
-if cmp_float "$SRC_DUR" "$OUT_DUR" "$TOL"; then
+if [ -n "$EXPECT_FRAMES" ]; then
+  EXPECT_DUR="$(awk -v n="$EXPECT_FRAMES" -v f="$SRC_FPS_V" 'BEGIN { printf "%.6f", n / f }')"
+  if cmp_float "$EXPECT_DUR" "$OUT_DUR" "$TOL"; then
+    ok "duration" "${OUT_DUR}s ≈ 期望 ${EXPECT_DUR}s（范围模式）"
+  else
+    no "duration" "${OUT_DUR}s vs 期望 ${EXPECT_DUR}s (超出 ${TOL}s 容差)"
+  fi
+elif cmp_float "$SRC_DUR" "$OUT_DUR" "$TOL"; then
   DELTA=$(awk -v a="$SRC_DUR" -v b="$OUT_DUR" 'BEGIN { d = a - b; if (d < 0) d = -d; printf "%.3f", d }')
   ok "duration" "${OUT_DUR}s (delta ${DELTA}s <= ${TOL}s)"
 else

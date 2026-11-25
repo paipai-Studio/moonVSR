@@ -155,6 +155,7 @@ tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/W
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
 tools/raw_matrix.sh               # FR-03 原始帧序列输入（YUV/RGB）
 tools/audio_matrix.sh             # FR-04 音轨透传/选择/音画同步
+tools/range_matrix.sh             # FR-05 指定时间区间/帧范围（起止帧误差 0）
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -288,6 +289,36 @@ audio=1
 - 重编码阶段的 `-shortest` 会在音频略短时截掉末尾视频帧 → 已移除，保证输出帧数严格等于输入；
 - AVI 容器 header 的 `nb_frames` 会虚报（301 vs 实际 300）→ 校验改用实际解码帧数 `nb_read_frames`；
 - Matroska/WebM 的视频/音频流没有 `stream duration` → 回退到容器时长比较。
+
+### 指定时间区间 / 帧范围处理（FR-05）
+
+`tools/ffmpeg_vsr.sh` 支持只处理片段，起止帧误差 0（验收要求 ≤ 1 帧）：
+
+```bash
+# 时间区间（秒，半开 [start,end)，按帧率映射到帧）
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --start 1.0 --end 2.0
+# 帧范围（0 起，闭区间）
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --start-frame 30 --end-frame 59
+# 单边界：只给起点（处理到片尾）或只给终点（从片头）
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 --end 0.5
+```
+
+映射规则：`--start` 就近取整 `round(start×fps)`，`--end` 向下取整 `floor(end×fps−0.5)`，保证 `[1.0, 2.0)` @30fps 精确对应帧 30..59；越界自动钳制到有效范围，起止倒置（空区间）报错退出（exit 2）。范围模式下音轨随视频同步截取（`-ss SF/fps -t N/fps`，仍 `-c:a copy`），输出校验改为按期望帧数/时长比对。
+
+验收脚本 `tools/range_matrix.sh` 生成 300 帧样本，每帧左上角用 12 个黑白块编码帧号（低位在前，支持 < 4096；黑白是 limited range 往返的精确锚点，量化误差不会翻转位判定——此前用灰度值直接编码帧号，±1~3 的编解码误差导致帧号误读），处理后回读输出片段的首末帧号断言完全一致：
+
+| 用例 | 请求 | 期望帧 | 实测首末 |
+| --- | --- | --- | --- |
+| R01 | `--start-frame 30 --end-frame 59` | 30 | 30..59 |
+| R02 | `--start-frame 0 --end-frame 0` | 1 | 0..0 |
+| R03 | `--start 1.0 --end 2.0` | 30 | 30..59 |
+| R04 | `--start 2.5 --end 3.0` | 15 | 75..89 |
+| R05 | `--start-frame 290 --end-frame 299` | 10 | 290..299 |
+| R06 | `--start-frame 250 --end-frame 400`（越界钳制） | 50 | 250..299 |
+| R07 | `--end 0.5` | 15 | 0..14 |
+| R08 | 起止倒置（负向） | — | 被拒绝 |
+
+实测 **FR-05：8/8 通过**（另验证单边界 `--start-frame 295` → 295..299），首末帧误差 0。样本位于 `fixtures/range/`。
 
 覆盖 PPM 往返、Lanczos 尺寸/常量色保持、单位缩放、时序钳制、PSNR，以及 CUDA/WebGPU 与 CPU 参考的数值一致性和 1×–4× 缩放。
 
