@@ -18,6 +18,7 @@ extern "C" fn mbt_vsr_cuda_process(
   scale : Int32,
   sharpen_milli : Int32,
   temporal_milli : Int32,
+  window : Int32,
   use_prev : Int32,
 ) -> Int32 = "mbt_vsr_cuda_process"
 
@@ -112,10 +113,14 @@ pub fn CudaUpscaler::process(
   scale : Int32,
   sharpen : Double,
   temporal : Double,
+  window : Int32,
 ) -> @core.Image raise {
   let _ = self
   if scale < 1 || scale > 4 {
     raise Failure::Failure("scale must be within 1..4")
+  }
+  if window != 1 && window != 3 && window != 5 && window != 7 {
+    raise Failure::Failure("window must be one of 1/3/5/7")
   }
   let dst_w = frame.width * scale
   let dst_h = frame.height * scale
@@ -129,6 +134,7 @@ pub fn CudaUpscaler::process(
     scale,
     to_milli(sharpen, 1500),
     to_milli(temporal, 900),
+    window,
     1,
   )
   if rc != 0 {

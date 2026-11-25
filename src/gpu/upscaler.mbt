@@ -3,6 +3,7 @@ pub struct UpscaleOptions {
   scale : Int32
   sharpen : Double
   temporal : Double
+  window : Int32
 }
 
 ///|
@@ -10,8 +11,9 @@ pub fn UpscaleOptions::new(
   scale~ : Int32 = 2,
   sharpen~ : Double = 0.6,
   temporal~ : Double = 0.0,
+  window~ : Int32 = 3,
 ) -> UpscaleOptions {
-  { scale, sharpen, temporal, }
+  { scale, sharpen, temporal, window, }
 }
 
 ///|
@@ -25,6 +27,9 @@ pub fn UpscaleOptions::validate(self : UpscaleOptions) -> Unit raise {
   if self.temporal < 0.0 || self.temporal > 0.9 {
     raise Failure::Failure("temporal weight must be within 0.0..0.9")
   }
+  if self.window != 1 && self.window != 3 && self.window != 5 && self.window != 7 {
+    raise Failure::Failure("window must be one of 1/3/5/7")
+  }
 }
 
 ///|
@@ -36,7 +41,7 @@ pub struct GpuUpscaler {
   layout_h : @wgpu.BindGroupLayout
   layout_v : @wgpu.BindGroupLayout
   layout_finish : @wgpu.BindGroupLayout
-  prev : Ref[@core.Image?]
+  history : Ref[Array[@core.Image]]
 }
 
 ///|
@@ -85,12 +90,15 @@ fn storage_layout() -> Array[UInt32] {
 
 ///|
 fn finish_layout() -> Array[UInt32] {
-  [
+  let types : Array[UInt32] = [
     @wgpu.BUFFER_BINDING_TYPE_UNIFORM,
     @wgpu.BUFFER_BINDING_TYPE_READ_ONLY_STORAGE,
-    @wgpu.BUFFER_BINDING_TYPE_READ_ONLY_STORAGE,
-    @wgpu.BUFFER_BINDING_TYPE_STORAGE,
   ]
+  for _i in 0..<6 {
+    types.push(@wgpu.BUFFER_BINDING_TYPE_READ_ONLY_STORAGE)
+  }
+  types.push(@wgpu.BUFFER_BINDING_TYPE_STORAGE)
+  types
 }
 
 ///|
@@ -118,7 +126,7 @@ pub fn GpuUpscaler::create(ctx : GpuContext) -> GpuUpscaler raise {
     layout_h,
     layout_v,
     layout_finish,
-    prev: Ref((None : @core.Image?)),
+    history: Ref(([] : Array[@core.Image])),
   }
 }
 
@@ -139,8 +147,10 @@ fn pack_params(
   scale : Int32,
   sharpen_milli : Int32,
   temporal_milli : Int32,
+  hist_count : Int32,
+  weights : Array[Int32],
 ) -> Bytes {
-  let bytes : Array[Byte] = Array::make(32, b'\x00')
+  let bytes : Array[Byte] = Array::make(64, b'\x00')
   push_u32_le(bytes, 0, src_w)
   push_u32_le(bytes, 4, src_h)
   push_u32_le(bytes, 8, dst_w)
@@ -149,6 +159,10 @@ fn pack_params(
   push_u32_le(bytes, 20, 1)
   push_u32_le(bytes, 24, sharpen_milli)
   push_u32_le(bytes, 28, temporal_milli)
+  push_u32_le(bytes, 32, hist_count)
+  for i in 0..<6 {
+    push_u32_le(bytes, 36 + i * 4, weights[i])
+  }
   Bytes::from_array(bytes)
 }
 
@@ -199,30 +213,45 @@ pub fn GpuUpscaler::process(
     ),
   )
 
-  let temporal_milli = match self.prev.val {
-    Some(prev) =>
-      if prev.width == dst_w && prev.height == dst_h {
-        milli(options.temporal, 0, 900)
-      } else {
-        0
-      }
-    None => 0
+  // Temporal window (FR-11): causal window of the current frame plus the
+  // previous (window-1)/2 outputs. A resolution change invalidates history;
+  // sequence heads with less history fall back to a smaller window (the
+  // weights are re-normalized over the available frames, no padding).
+  let half = (options.window - 1) / 2
+  let hist = self.history.val
+  if hist.length() > 0 {
+    let last = hist[hist.length() - 1]
+    if last.width != dst_w || last.height != dst_h {
+      self.history.val = []
+    }
   }
-  let prev_img = match self.prev.val {
-    Some(prev) =>
-      if prev.width == dst_w && prev.height == dst_h {
-        prev
-      } else {
-        @core.Image::blank(dst_w, dst_h)
-      }
-    None => @core.Image::blank(dst_w, dst_h)
+  let hist = self.history.val
+  let usable : Array[@core.Image] = []
+  let mut idx = hist.length()
+  while idx > 0 && usable.length() < half {
+    idx = idx - 1
+    usable.push(hist[idx])
   }
-  let prev_buf = device.create_buffer_init(
-    usage=storage,
-    prev_img.to_rgba_bytes(),
-  )
+  let count = usable.length()
+  let weights : Array[Int32] = [0, 0, 0, 0, 0, 0]
+  if count > 0 && options.temporal > 0.0 {
+    let denom = (count * (count + 1)).to_double() / 2.0
+    for i in 0..<count {
+      weights[i] = milli(
+        options.temporal * (count - i).to_double() / denom,
+        0, 900,
+      )
+    }
+  }
+
+  let hist_bufs : Array[@wgpu.Buffer] = []
+  for i in 0..<6 {
+    let img : @core.Image = if i < count { usable[i] } else { frame }
+    hist_bufs.push(device.create_buffer_init(usage=storage, img.to_rgba_bytes()))
+  }
 
   let sharpen_milli = milli(options.sharpen, 0, 1500)
+  let temporal_milli = milli(options.temporal, 0, 900)
   let params_h = device.create_buffer_init(
     usage=@wgpu.BufferUsage::from_u64(@wgpu.BUFFER_USAGE_UNIFORM),
     pack_params(
@@ -233,6 +262,8 @@ pub fn GpuUpscaler::process(
       options.scale,
       sharpen_milli,
       temporal_milli,
+      count,
+      weights,
     ),
   )
   let params_v = device.create_buffer_init(
@@ -245,6 +276,8 @@ pub fn GpuUpscaler::process(
       options.scale,
       sharpen_milli,
       temporal_milli,
+      count,
+      weights,
     ),
   )
   let params_f = device.create_buffer_init(
@@ -257,6 +290,8 @@ pub fn GpuUpscaler::process(
       options.scale,
       sharpen_milli,
       temporal_milli,
+      count,
+      weights,
     ),
   )
 
@@ -272,11 +307,16 @@ pub fn GpuUpscaler::process(
   check_bind(builder_v.add_buffer(2U, tmp_v), "v/dst")
   let bind_v = builder_v.finish(device, self.layout_v)
 
-  let builder_f = @wgpu.BindGroupBuilder::new(max_entries=4UL)
+  let builder_f = @wgpu.BindGroupBuilder::new(max_entries=9UL)
   check_bind(builder_f.add_buffer(0U, params_f), "f/params")
   check_bind(builder_f.add_buffer(1U, tmp_v), "f/cur")
-  check_bind(builder_f.add_buffer(2U, prev_buf), "f/prev")
-  check_bind(builder_f.add_buffer(3U, out_buf), "f/out")
+  for i in 0..<6 {
+    check_bind(
+      builder_f.add_buffer((2 + i).reinterpret_as_uint(), hist_bufs[i]),
+      "f/hist\{i}",
+    )
+  }
+  check_bind(builder_f.add_buffer(8U, out_buf), "f/out")
   let bind_f = builder_f.finish(device, self.layout_finish)
 
   let encoder = device.create_command_encoder()
@@ -319,7 +359,9 @@ pub fn GpuUpscaler::process(
   src_buf.release()
   tmp_h.release()
   tmp_v.release()
-  prev_buf.release()
+  for i in 0..<6 {
+    hist_bufs[i].release()
+  }
   out_buf.release()
   staging.release()
   if data.length() != out_size {
@@ -328,13 +370,22 @@ pub fn GpuUpscaler::process(
     )
   }
   let result = @core.Image::from_rgba_bytes(dst_w, dst_h, data)
-  self.prev.val = Some(result)
+  self.history.val.push(result)
+  if self.history.val.length() > 6 {
+    let old = self.history.val
+    let trimmed : Array[@core.Image] = []
+    let start = old.length() - 6
+    for i in start..<old.length() {
+      trimmed.push(old[i])
+    }
+    self.history.val = trimmed
+  }
   result
 }
 
 ///|
 pub fn GpuUpscaler::reset_temporal(self : GpuUpscaler) -> Unit {
-  self.prev.val = (None : @core.Image?)
+  self.history.val = []
 }
 
 ///|

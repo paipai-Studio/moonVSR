@@ -16,7 +16,7 @@
 | 3 | 边缘感知 USM 锐化 + 时序融合 | `sW×sH` → `sW×sH` |
 
 - **边缘感知锐化**：3×3 高斯构造高频分量，按局部梯度幅值调制强度，平坦区不放大噪声。
-- **时序融合**：TAA 风格邻域钳制（上一帧 clamp 到当前帧 3×3 邻域范围）后指数混合，抑制闪烁与拖影。
+- **时序融合**：TAA 风格邻域钳制（历史帧 clamp 到当前帧 3×3 邻域范围）后指数混合，抑制闪烁与拖影；窗口大小可配置（FR-11，`--window 1/3/5/7`）。
 - 两个后端实现了同一套数学，**同一帧输出逐像素完全一致**（实测 maxdiff = 0）。
 
 ## 目录结构
@@ -64,9 +64,9 @@ main.exe probe      # 查看 CUDA / WebGPU 设备状态
 # 单帧
 main.exe upscale --in in.ppm --out out.ppm --scale 2 --sharpen 0.6
 
-# 帧序列（时序融合跨帧生效）
+# 帧序列（时序融合跨帧生效，窗口可配置）
 main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
-    --sharpen 0.6 --temporal 0.2 --engine auto
+    --sharpen 0.6 --temporal 0.2 --window 3 --engine auto
 
 # 指定后端 / 基准测试
 main.exe upscale ... --engine webgpu
@@ -149,7 +149,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 16 个：core 9 + webgpu 3 + cuda 4
+moon test --target native      # 单元测试 33 个：core 21 + webgpu 4 + cuda 8
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
@@ -158,6 +158,7 @@ tools/audio_matrix.sh             # FR-04 音轨透传/选择/音画同步
 tools/range_matrix.sh             # FR-05 指定时间区间/帧范围（起止帧误差 0）
 tools/hdr_matrix.sh               # FR-06 HDR10/HLG 元数据识别与保留（明确提示）
 tools/scale_matrix.sh             # FR-10 x2/x4 超分倍率与输出尺寸关系
+tools/window_matrix.sh            # FR-11 时序窗口 1/3/5/7 与边界收缩策略
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -376,6 +377,38 @@ CLI `--scale` 支持 1..4 整数倍率（x2 / x4 为 P0 档位），输出尺寸
 | S08/S09 | scale=5 / scale=0（负向） | 被明确拒绝 |
 
 实测 **FR-10：9/9 通过**（CUDA 后端真机执行，含逐帧尺寸断言）。
+
+### 时序窗口参数与边界策略（FR-11）
+
+CLI `--window` 支持时序窗口大小 1/3/5/7（P0 档位），两个后端分别校验 `window ∈ {1,3,5,7}`，越界明确报错 `window must be one of 1/3/5/7`，不静默回退。窗口是**因果窗口**：当前帧 + 前 `(window-1)/2` 帧超分输出，逐帧流式融合（不需要预读后续帧）。
+
+```bash
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+    --sharpen 0.5 --temporal 0.4 --window 7
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.4 --window 7
+```
+
+- **窗口语义**：历史帧逐个 clamp 到当前帧 3×3 邻域后按三角权重融合（越新权重越大），历史总权重 = `--temporal`，当前帧权重 = `1 - temporal`，亮度守恒。
+- **边界帧策略（明确收缩，不填充）**：序列头部历史不足时窗口收缩到可用帧数，权重按可用帧重新归一化——第 1 帧无历史，输出即纯空间超分结果；分辨率变化清空历史。权重分配到千分之一精度（milli），WebGPU 与 CUDA 两侧同一公式。
+- **窗口 1**：等价关闭时序融合（输出与 `--temporal 0` 逐像素一致）。
+- 单帧输入提示 `window falls back to 1`（无历史可用）。
+
+验收脚本 `tools/window_matrix.sh`（运动序列逐像素断言 + 视频全链路，样本位于 `fixtures/window/`）实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| W01 | window=1 + temporal>0 与 temporal=0 输出逐帧一致（maxdiff=0） | PASS |
+| W02 | window=3 首帧 == window=1 首帧（头部收缩） | PASS |
+| W03 | window=5 与 window=3 前 2 帧一致（可用历史相同） | PASS |
+| W04 | window=5 与 window=7 前 3 帧一致 | PASS |
+| W05 | window=7 自帧 4 起与 window=5 分叉（满 3 帧历史） | PASS |
+| W06 | window=7 全序列 != 无时序基准（融合真实生效） | PASS |
+| W07/W08 | 负向 window=2 / window=4 被明确拒绝 | PASS |
+| W09 | 视频端到端 `--window 7`（帧数/分辨率断言） | PASS |
+
+实测 **FR-11：9/9 通过**（CUDA 后端真机执行，运动序列逐像素比对）。
+
+单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
 
 覆盖 PPM 往返、Lanczos 尺寸/常量色保持、单位缩放、时序钳制、PSNR，以及 CUDA/WebGPU 与 CPU 参考的数值一致性和 1×–4× 缩放。
 

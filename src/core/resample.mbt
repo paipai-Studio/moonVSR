@@ -246,6 +246,70 @@ pub fn temporal_blend(cur : Image, prev : Image, weight : Double) -> Image {
 }
 
 ///|
+/// Multi-frame temporal accumulation over a causal window (FR-11 CPU
+/// reference). Every history frame is clamped to the current frame's 3x3
+/// neighbourhood before blending; `weights_milli[i]` belongs to `hists[i]`
+/// (index 0 = newest frame). Mirrors the GPU finish-pass math.
+pub fn temporal_blend_window(
+  cur : Image,
+  hists : Array[Image],
+  weights_milli : Array[Int32],
+) -> Image {
+  let count = if hists.length() < weights_milli.length() {
+    hists.length()
+  } else {
+    weights_milli.length()
+  }
+  for i in 0..<count {
+    if hists[i].width != cur.width || hists[i].height != cur.height {
+      return copy_image(cur)
+    }
+  }
+  if count == 0 {
+    return copy_image(cur)
+  }
+  let dst = Image::blank(cur.width, cur.height)
+  for y in 0..<cur.height {
+    for x in 0..<cur.width {
+      let (cr, cg, cb) = cur.sample_clamped(x, y)
+      let (l0, l1, l2) = cur.sample_clamped(x - 1, y)
+      let (r0, r1, r2) = cur.sample_clamped(x + 1, y)
+      let (t0, t1, t2) = cur.sample_clamped(x, y - 1)
+      let (b0, b1, b2) = cur.sample_clamped(x, y + 1)
+      let mnr = min3(min3(l0, r0, t0), b0, cr)
+      let mxr = max3(max3(l0, r0, t0), b0, cr)
+      let mng = min3(min3(l1, r1, t1), b1, cg)
+      let mxg = max3(max3(l1, r1, t1), b1, cg)
+      let mnb = min3(min3(l2, r2, t2), b2, cb)
+      let mxb = max3(max3(l2, r2, t2), b2, cb)
+      let mut acc_r = 0.0
+      let mut acc_g = 0.0
+      let mut acc_b = 0.0
+      let mut wsum = 0.0
+      for i in 0..<count {
+        let w = weights_milli[i].to_double() / 1000.0
+        if w > 0.0 {
+          let (pr, pg, pb) = hists[i].sample_clamped(x, y)
+          acc_r = acc_r + clamp_double(pr, mnr, mxr) * w
+          acc_g = acc_g + clamp_double(pg, mng, mxg) * w
+          acc_b = acc_b + clamp_double(pb, mnb, mxb) * w
+          wsum = wsum + w
+        }
+      }
+      write_pixel_3(
+        dst,
+        x,
+        y,
+        cr * (1.0 - wsum) + acc_r,
+        cg * (1.0 - wsum) + acc_g,
+        cb * (1.0 - wsum) + acc_b,
+      )
+    }
+  }
+  dst
+}
+
+///|
 fn min(a : Double, b : Double) -> Double {
   if a < b {
     a

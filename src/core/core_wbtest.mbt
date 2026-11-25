@@ -113,3 +113,54 @@ test "sharpen amount zero is identity" {
   let out = sharpen_edge_aware(img, 0.0)
   inspect(max_abs_diff(img, out), content="0")
 }
+
+///|
+test "temporal blend window without history is identity" {
+  let cur = Image::blank(3, 3)
+  cur.set_rgb(1, 1, 7, 8, 9)
+  let out = temporal_blend_window(cur, [], [])
+  inspect(max_abs_diff(cur, out), content="0")
+}
+
+///|
+test "temporal blend window blends one history frame" {
+  let cur = Image::blank(4, 4)
+  let hist = Image::blank(4, 4)
+  cur.set_rgb(1, 1, 200, 10, 10)
+  hist.set_rgb(1, 1, 10, 200, 200)
+  let blended = temporal_blend_window(cur, [hist], [400])
+  let (r, g, b) = blended.sample_clamped(1, 1)
+  inspect(r.to_int(), content="124")
+  inspect(g.to_int(), content="10")
+  inspect(b.to_int(), content="10")
+}
+
+///|
+test "temporal blend window weights newest history most" {
+  let cur = Image::blank(4, 4)
+  let newest = Image::blank(4, 4)
+  let oldest = Image::blank(4, 4)
+  cur.set_rgb(1, 1, 200, 10, 10)
+  newest.set_rgb(1, 1, 100, 10, 10)
+  oldest.set_rgb(1, 1, 20, 10, 10)
+  let blended = temporal_blend_window(cur, [newest, oldest], [600, 300])
+  let (r, _, _) = blended.sample_clamped(1, 1)
+  inspect(r.to_int(), content="86")
+}
+
+///|
+test "temporal blend window clamps history to neighbourhood" {
+  let cur = Image::blank(4, 4)
+  let hist = Image::blank(4, 4)
+  for y in 0..<4 {
+    for x in 0..<4 {
+      cur.set_rgb(x, y, 100, 100, 100)
+      hist.set_rgb(x, y, 104, 104, 104)
+    }
+  }
+  let blended = temporal_blend_window(cur, [hist], [900])
+  let (r, g, b) = blended.sample_clamped(2, 2)
+  inspect(r.to_int(), content="100")
+  inspect(g.to_int(), content="100")
+  inspect(b.to_int(), content="100")
+}

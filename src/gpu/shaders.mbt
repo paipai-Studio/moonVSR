@@ -3,7 +3,7 @@
 /// it keeps the CPU-side packing endianness-exact and avoids float bit games.
 ///
 /// layout: src_w, src_h, dst_w, dst_h, scale_num, scale_den, sharpen_milli,
-/// temporal_milli
+/// temporal_milli, hist_count, w0..w5 (temporal window weights, milli)
 pub const WGSL_PARAMS_STRUCT : String =
   #|struct Params {
   #|  src_w : u32,
@@ -14,6 +14,13 @@ pub const WGSL_PARAMS_STRUCT : String =
   #|  scale_den : u32,
   #|  sharpen_milli : u32,
   #|  temporal_milli : u32,
+  #|  hist_count : u32,
+  #|  w0 : u32,
+  #|  w1 : u32,
+  #|  w2 : u32,
+  #|  w3 : u32,
+  #|  w4 : u32,
+  #|  w5 : u32,
   #|};
   #|
 
@@ -54,7 +61,6 @@ pub const WGSL_COMMON_FNS : String =
 /// Horizontal Lanczos3 pass: (src_w, src_h) -> (dst_w, src_h).
 pub fn wgsl_lanczos_h() -> String {
   let body =
-    #|
     #|@group(0) @binding(0) var<uniform> params : Params;
     #|@group(0) @binding(1) var<storage, read> src : array<u32>;
     #|@group(0) @binding(2) var<storage, read_write> dst : array<u32>;
@@ -63,27 +69,32 @@ pub fn wgsl_lanczos_h() -> String {
     #|fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     #|  let x = gid.x;
     #|  let y = gid.y;
-    #|  if (x >= params.dst_w || y >= params.src_h) {
+    #|  let w = params.src_w;
+    #|  let h = params.src_h;
+    #|  let dw = params.dst_w;
+    #|  if (x >= dw || y >= h) {
     #|    return;
     #|  }
     #|  let scale = f32(params.scale_num) / f32(params.scale_den);
     #|  let cx = (f32(x) + 0.5) / scale - 0.5;
     #|  let base = i32(floor(cx));
-    #|  var acc = vec3<f32>(0.0);
+    #|  var acc = vec3<f32>(0.0, 0.0, 0.0);
     #|  var wsum = 0.0;
     #|  for (var i = 0; i < 7; i = i + 1) {
     #|    let tap = base - 3 + i;
-    #|    let w = lanczos3(f32(tap) - cx);
-    #|    let sx = u32(clamp(tap, 0, i32(params.src_w) - 1));
-    #|    acc = acc + unpack(src[y * params.src_w + sx]) * w;
-    #|    wsum = wsum + w;
+    #|    let weight = lanczos3(f32(tap) - cx);
+    #|    let sx = u32(min(max(tap, 0), i32(w) - 1));
+    #|    let s = unpack(src[u32(y) * w + sx]);
+    #|    acc = acc + s * weight;
+    #|    wsum = wsum + weight;
     #|  }
     #|  if (abs(wsum) > 1e-6) {
     #|    acc = acc / wsum;
     #|  }
-    #|  dst[y * params.dst_w + x] = pack(acc);
+    #|  dst[u32(y) * dw + x] = pack(acc);
     #|}
     #|
+
   WGSL_PARAMS_STRUCT + WGSL_COMMON_FNS + body
 }
 
@@ -91,7 +102,6 @@ pub fn wgsl_lanczos_h() -> String {
 /// Vertical Lanczos3 pass: (dst_w, src_h) -> (dst_w, dst_h).
 pub fn wgsl_lanczos_v() -> String {
   let body =
-    #|
     #|@group(0) @binding(0) var<uniform> params : Params;
     #|@group(0) @binding(1) var<storage, read> src : array<u32>;
     #|@group(0) @binding(2) var<storage, read_write> dst : array<u32>;
@@ -100,40 +110,62 @@ pub fn wgsl_lanczos_v() -> String {
     #|fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     #|  let x = gid.x;
     #|  let y = gid.y;
-    #|  if (x >= params.dst_w || y >= params.dst_h) {
+    #|  let w = params.dst_w;
+    #|  let sh = params.src_h;
+    #|  let dh = params.dst_h;
+    #|  if (x >= w || y >= dh) {
     #|    return;
     #|  }
     #|  let scale = f32(params.scale_num) / f32(params.scale_den);
     #|  let cy = (f32(y) + 0.5) / scale - 0.5;
     #|  let base = i32(floor(cy));
-    #|  var acc = vec3<f32>(0.0);
+    #|  var acc = vec3<f32>(0.0, 0.0, 0.0);
     #|  var wsum = 0.0;
     #|  for (var i = 0; i < 7; i = i + 1) {
     #|    let tap = base - 3 + i;
-    #|    let w = lanczos3(f32(tap) - cy);
-    #|    let sy = u32(clamp(tap, 0, i32(params.src_h) - 1));
-    #|    acc = acc + unpack(src[sy * params.dst_w + x]) * w;
-    #|    wsum = wsum + w;
+    #|    let weight = lanczos3(f32(tap) - cy);
+    #|    let sy = u32(min(max(tap, 0), i32(sh) - 1));
+    #|    let s = unpack(src[sy * w + x]);
+    #|    acc = acc + s * weight;
+    #|    wsum = wsum + weight;
     #|  }
     #|  if (abs(wsum) > 1e-6) {
     #|    acc = acc / wsum;
     #|  }
-    #|  dst[y * params.dst_w + x] = pack(acc);
+    #|  dst[u32(y) * w + x] = pack(acc);
     #|}
     #|
+
   WGSL_PARAMS_STRUCT + WGSL_COMMON_FNS + body
 }
 
 ///|
-/// Final pass: edge-aware unsharp masking followed by temporal accumulation.
-/// The previous frame is clamped to the local 3x3 range to suppress ghosting.
+/// Final pass: edge-aware unsharp masking followed by temporal accumulation
+/// over a configurable causal window (1/3/5/7 frames). Every history frame is
+/// clamped to the current frame's 3x3 range to suppress ghosting. History
+/// slots beyond the available window carry weight 0, so sequence heads fall
+/// back to a smaller window instead of padding.
 pub fn wgsl_finish() -> String {
-  let body =
-    #|
+  let mut hist_body = ""
+  for i in 0..<6 {
+    hist_body = hist_body +
+      "    if (params.hist_count > \{i}u && params.w\{i} > 0u) {\n" +
+      "      let p\{i} = unpack(hist\{i}[idx]);\n" +
+      "      let pc\{i} = clamp(p\{i}, mn, mx);\n" +
+      "      acc = acc + pc\{i} * (f32(params.w\{i}) / 1000.0);\n" +
+      "      wsum = wsum + f32(params.w\{i}) / 1000.0;\n" +
+      "    }\n"
+  }
+  let body_head =
     #|@group(0) @binding(0) var<uniform> params : Params;
     #|@group(0) @binding(1) var<storage, read> cur : array<u32>;
-    #|@group(0) @binding(2) var<storage, read> prev : array<u32>;
-    #|@group(0) @binding(3) var<storage, read_write> out : array<u32>;
+    #|@group(0) @binding(2) var<storage, read> hist0 : array<u32>;
+    #|@group(0) @binding(3) var<storage, read> hist1 : array<u32>;
+    #|@group(0) @binding(4) var<storage, read> hist2 : array<u32>;
+    #|@group(0) @binding(5) var<storage, read> hist3 : array<u32>;
+    #|@group(0) @binding(6) var<storage, read> hist4 : array<u32>;
+    #|@group(0) @binding(7) var<storage, read> hist5 : array<u32>;
+    #|@group(0) @binding(8) var<storage, read_write> out : array<u32>;
     #|
     #|@compute @workgroup_size(8, 8)
     #|fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
@@ -164,21 +196,23 @@ pub fn wgsl_finish() -> String {
     #|            + abs(t.x - b.x) + abs(t.y - b.y) + abs(t.z - b.z)) / 6.0;
     #|  let edge = clamp(grad / 12.0, 0.0, 1.0);
     #|  let sharpen = f32(params.sharpen_milli) / 1000.0;
-    #|  let temporal = f32(params.temporal_milli) / 1000.0;
     #|
     #|  var outc = c;
     #|  if (sharpen > 0.0) {
     #|    outc = c + sharpen * edge * (c - blur);
     #|  }
-    #|  if (temporal > 0.0) {
-    #|    let p = unpack(prev[idx]);
+    #|  if (params.hist_count > 0u) {
     #|    let mn = min(min(min(l, r), min(t, b)), c);
     #|    let mx = max(max(max(l, r), max(t, b)), c);
-    #|    let pc = clamp(p, mn, mx);
-    #|    outc = mix(outc, pc, temporal);
+    #|    var acc = vec3<f32>(0.0, 0.0, 0.0);
+    #|    var wsum = 0.0;
+    #|
+  let body_tail =
+    #|    outc = outc * (1.0 - wsum) + acc;
     #|  }
     #|  out[idx] = pack(outc);
     #|}
     #|
-  WGSL_PARAMS_STRUCT + WGSL_COMMON_FNS + body
+
+  WGSL_PARAMS_STRUCT + WGSL_COMMON_FNS + body_head + hist_body + body_tail
 }

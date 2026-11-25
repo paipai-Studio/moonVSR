@@ -71,3 +71,27 @@ test "gpu upscale scale factors" {
   }
   upscaler.release()
 }
+
+///|
+test "upscale options validate window choices" {
+  for window in [1, 3, 5, 7] {
+    let options = UpscaleOptions::new(window~)
+    let ok = try {
+      options.validate()
+      true
+    } catch {
+      _ => false
+    }
+    inspect(ok, content="true")
+  }
+  for window in [0, 2, 4, 6, 8, -1] {
+    let options = UpscaleOptions::new(window~)
+    let rejected = try {
+      options.validate()
+      false
+    } catch {
+      _ => true
+    }
+    inspect(rejected, content="true")
+  }
+}

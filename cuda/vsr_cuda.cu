@@ -7,18 +7,21 @@
 #include <string.h>
 
 #define VSR_TAPS 7
+#define VSR_MAX_HIST 6
 
 static uchar4 *g_src = nullptr;
 static uchar4 *g_mid = nullptr;
 static uchar4 *g_cur = nullptr;
 static uchar4 *g_out = nullptr;
-static uchar4 *g_prev = nullptr;
 static int g_src_px = 0;
 static int g_mid_px = 0;
 static int g_cur_px = 0;
 static int g_out_px = 0;
-static int g_prev_px = 0;
-static int g_have_prev = 0;
+static uchar4 *g_hist[VSR_MAX_HIST] = {nullptr};
+static int g_hist_cap[VSR_MAX_HIST] = {0};
+static int g_hist_count = 0;  // stored frames (max 6), newest at slot 0
+static int g_hist_w = 0;
+static int g_hist_h = 0;
 static cudaStream_t g_stream = nullptr;
 static char g_error[512] = {0};
 
@@ -152,10 +155,17 @@ __device__ __forceinline__ float3 as_float3(uchar4 c) {
   return make_float3((float)c.x, (float)c.y, (float)c.z);
 }
 
+// Temporal window state passed by value (FR-11): slot 0 is the newest history
+// frame, weights are milli-precision triangular (newest heaviest).
+typedef struct VsrHistSet {
+  const uchar4 *ptrs[VSR_MAX_HIST];
+  int weights_milli[VSR_MAX_HIST];
+  int count;
+} VsrHistSet;
+
 __global__ void finish_kernel(const uchar4 *__restrict__ cur,
-                              const uchar4 *__restrict__ prev,
                               uchar4 *__restrict__ out, int w, int h,
-                              float sharpen, float temporal, int has_prev) {
+                              float sharpen, VsrHistSet hist) {
   int x = blockIdx.x * blockDim.x + threadIdx.x;
   int y = blockIdx.y * blockDim.y + threadIdx.y;
   if (x >= w || y >= h) {
@@ -188,21 +198,34 @@ __global__ void finish_kernel(const uchar4 *__restrict__ cur,
     outc.y = c.y + sharpen * edge * (c.y - blur.y);
     outc.z = c.z + sharpen * edge * (c.z - blur.z);
   }
-  if (has_prev && temporal > 0.0f) {
-    float3 p = as_float3(prev[idx]);
-    float3 mn, mx, pc;
+  if (hist.count > 0) {
+    float3 mn, mx;
     mn.x = fminf(fminf(fminf(l.x, r.x), fminf(t.x, b.x)), c.x);
     mn.y = fminf(fminf(fminf(l.y, r.y), fminf(t.y, b.y)), c.y);
     mn.z = fminf(fminf(fminf(l.z, r.z), fminf(t.z, b.z)), c.z);
     mx.x = fmaxf(fmaxf(fmaxf(l.x, r.x), fmaxf(t.x, b.x)), c.x);
     mx.y = fmaxf(fmaxf(fmaxf(l.y, r.y), fmaxf(t.y, b.y)), c.y);
     mx.z = fmaxf(fmaxf(fmaxf(l.z, r.z), fmaxf(t.z, b.z)), c.z);
-    pc.x = fminf(fmaxf(p.x, mn.x), mx.x);
-    pc.y = fminf(fmaxf(p.y, mn.y), mx.y);
-    pc.z = fminf(fmaxf(p.z, mn.z), mx.z);
-    outc.x = outc.x + temporal * (pc.x - outc.x);
-    outc.y = outc.y + temporal * (pc.y - outc.y);
-    outc.z = outc.z + temporal * (pc.z - outc.z);
+    float3 acc = make_float3(0.0f, 0.0f, 0.0f);
+    float wsum = 0.0f;
+    for (int i = 0; i < hist.count; ++i) {
+      float w = (float)hist.weights_milli[i] / 1000.0f;
+      if (w <= 0.0f) {
+        continue;
+      }
+      float3 p = as_float3(hist.ptrs[i][idx]);
+      float3 pc;
+      pc.x = fminf(fmaxf(p.x, mn.x), mx.x);
+      pc.y = fminf(fmaxf(p.y, mn.y), mx.y);
+      pc.z = fminf(fmaxf(p.z, mn.z), mx.z);
+      acc.x += pc.x * w;
+      acc.y += pc.y * w;
+      acc.z += pc.z * w;
+      wsum += w;
+    }
+    outc.x = outc.x * (1.0f - wsum) + acc.x;
+    outc.y = outc.y * (1.0f - wsum) + acc.y;
+    outc.z = outc.z * (1.0f - wsum) + acc.z;
   }
   out[idx] = make_uchar4(quantize(outc.x), quantize(outc.y), quantize(outc.z), 255);
 }
@@ -242,14 +265,18 @@ int vsr_cuda_device_memory_mb(void) {
 
 const char *vsr_cuda_last_error(void) { return g_error; }
 
-void vsr_cuda_reset(void) { g_have_prev = 0; }
+void vsr_cuda_reset(void) { g_hist_count = 0; }
 
 // Returns 0 on success. `dst` must hold dst_w*dst_h*4 bytes.
 int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
                      unsigned char *dst, int scale, int sharpen_milli,
-                     int temporal_milli, int use_prev) {
+                     int temporal_milli, int window, int use_prev) {
   if (src == nullptr || dst == nullptr || src_w <= 0 || src_h <= 0 || scale < 1) {
     snprintf(g_error, sizeof(g_error), "invalid argument");
+    return -2;
+  }
+  if (window != 1 && window != 3 && window != 5 && window != 7) {
+    snprintf(g_error, sizeof(g_error), "window must be one of 1/3/5/7");
     return -2;
   }
   if (ensure_stream() != 0) {
@@ -264,9 +291,38 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
   if (ensure_buf(&g_src, &g_src_px, src_px) != 0 ||
       ensure_buf(&g_mid, &g_mid_px, mid_px) != 0 ||
       ensure_buf(&g_cur, &g_cur_px, out_px) != 0 ||
-      ensure_buf(&g_out, &g_out_px, out_px) != 0 ||
-      ensure_buf(&g_prev, &g_prev_px, out_px) != 0) {
+      ensure_buf(&g_out, &g_out_px, out_px) != 0) {
     return -1;
+  }
+
+  // FR-11: a resolution change invalidates stored history; sequence heads
+  // with less history than the window shrink the window (weights are
+  // re-normalized over the available frames, no padding).
+  if (g_hist_count > 0 && (g_hist_w != dst_w || g_hist_h != dst_h)) {
+    g_hist_count = 0;
+  }
+  int half = (window - 1) / 2;
+  int hist_used = 0;
+  if (use_prev != 0 && half > 0 && temporal_milli > 0 && g_hist_count > 0) {
+    hist_used = half < g_hist_count ? half : g_hist_count;
+  }
+  VsrHistSet hist;
+  memset(&hist, 0, sizeof(hist));
+  hist.count = hist_used;
+  if (hist_used > 0) {
+    double denom = (double)hist_used * ((double)hist_used + 1.0) / 2.0;
+    for (int i = 0; i < hist_used; ++i) {
+      double w = (double)temporal_milli * (double)(hist_used - i) / denom;
+      int wm = (int)(w + 0.5);
+      if (wm < 0) {
+        wm = 0;
+      }
+      if (wm > 900) {
+        wm = 900;
+      }
+      hist.weights_milli[i] = wm;
+      hist.ptrs[i] = g_hist[i];
+    }
   }
 
   size_t src_bytes = (size_t)src_px * 4;
@@ -284,11 +340,9 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
   dim3 grid_v((dst_w + 7) / 8, (dst_h + 7) / 8);
   lanczos_v_kernel<<<grid_v, block, 0, g_stream>>>(g_mid, g_cur, dst_w, src_h, dst_h,
                                                    (float)scale);
-  int use_prev_now = (use_prev != 0 && g_have_prev != 0) ? 1 : 0;
-  finish_kernel<<<grid_v, block, 0, g_stream>>>(g_cur, g_prev, g_out, dst_w, dst_h,
+  finish_kernel<<<grid_v, block, 0, g_stream>>>(g_cur, g_out, dst_w, dst_h,
                                                 (float)sharpen_milli / 1000.0f,
-                                                (float)temporal_milli / 1000.0f,
-                                                use_prev_now);
+                                                hist);
   if (cudaGetLastError() != cudaSuccess) {
     set_error("kernel launch");
     return -1;
@@ -297,15 +351,29 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
     set_error("cudaMemcpyAsync(D2H)");
     return -1;
   }
-  if (cudaMemcpyAsync(g_prev, g_out, out_bytes, cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess) {
-    set_error("cudaMemcpyAsync(D2D)");
-    return -1;
-  }
   if (cudaStreamSynchronize(g_stream) != cudaSuccess) {
     set_error("cudaStreamSynchronize");
     return -1;
   }
-  g_have_prev = 1;
+
+  // Rotate history: the finished frame becomes the newest slot (0); the
+  // retired oldest slot's buffer is reused as next frame's output buffer.
+  // Pointer shuffle only — no device-to-device pixel copy.
+  uchar4 *retired = g_hist[VSR_MAX_HIST - 1];
+  int retired_cap = g_hist_cap[VSR_MAX_HIST - 1];
+  for (int i = VSR_MAX_HIST - 1; i > 0; --i) {
+    g_hist[i] = g_hist[i - 1];
+    g_hist_cap[i] = g_hist_cap[i - 1];
+  }
+  g_hist[0] = g_out;
+  g_hist_cap[0] = g_out_px;
+  g_out = retired;
+  g_out_px = retired_cap;
+  if (g_hist_count < VSR_MAX_HIST) {
+    g_hist_count += 1;
+  }
+  g_hist_w = dst_w;
+  g_hist_h = dst_h;
   return 0;
 }
 
@@ -318,10 +386,16 @@ void vsr_cuda_shutdown(void) {
   cudaFree(g_mid);
   cudaFree(g_cur);
   cudaFree(g_out);
-  cudaFree(g_prev);
-  g_src = g_mid = g_cur = g_out = g_prev = nullptr;
-  g_src_px = g_mid_px = g_cur_px = g_out_px = g_prev_px = 0;
-  g_have_prev = 0;
+  for (int i = 0; i < VSR_MAX_HIST; ++i) {
+    cudaFree(g_hist[i]);
+    g_hist[i] = nullptr;
+    g_hist_cap[i] = 0;
+  }
+  g_src = g_mid = g_cur = g_out = nullptr;
+  g_src_px = g_mid_px = g_cur_px = g_out_px = 0;
+  g_hist_count = 0;
+  g_hist_w = 0;
+  g_hist_h = 0;
 }
 
 }  // extern "C"

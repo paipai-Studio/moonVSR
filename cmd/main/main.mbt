@@ -6,9 +6,10 @@ fn usage() -> String {
     #|commands:
     #|  probe                                   print CUDA / WebGPU device status
     #|  upscale --in <in.ppm> --out <out.ppm>   super-resolve a single PPM frame
-    #|  upscale --in-dir <dir> --out-dir <dir>  process a numbered PPM frame sequence
-    #|          [--scale 2] [--sharpen 0.6] [--temporal 0.2] [--quiet]
-    #|          [--engine auto|cuda|webgpu]
+#|  upscale --in-dir <dir> --out-dir <dir>  process a numbered PPM frame sequence
+#|          [--scale 2] [--sharpen 0.6] [--temporal 0.2] [--window 3] [--quiet]
+#|          [--engine auto|cuda|webgpu]   --window: 1/3/5/7 (causal temporal window;
+#|          sequence heads shrink the window when history is short)
     #|  upscale --in-raw <frames> --raw-format <fmt> --width W --height H --out-dir <dir>
     #|          <fmt>: rgb24|bgr24|rgba|bgra|yuv420p|yuv422p|yuv444p|nv12
     #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
@@ -145,7 +146,13 @@ fn Processor::process(
 ) -> @core.Image raise {
   match self {
     Cuda(upscaler) =>
-      upscaler.process(image, options.scale, options.sharpen, options.temporal)
+      upscaler.process(
+        image,
+        options.scale,
+        options.sharpen,
+        options.temporal,
+        options.window,
+      )
     WebGpu(upscaler) => upscaler.process(image, options)
   }
 }
@@ -235,6 +242,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   let scale = int_flag(args, "--scale", 2)
   let sharpen = double_flag(args, "--sharpen", 0.6)
   let temporal = double_flag(args, "--temporal", 0.0)
+  let window = int_flag(args, "--window", 3)
   let limit = int_flag(args, "--limit", 0)
   let matrix_name = match flag_value(args, "--color-matrix") {
     Some(v) => v
@@ -254,11 +262,16 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     "input   : \{input} (\{total} raw frames, \{width}x\{height}, scale x\{scale})",
   )
   println("raw     : \{raw_name} / matrix=\{matrix_name} / range=\{range_name}")
+  if temporal > 0.0 && window > 1 {
+    println(
+      "temporal: window=\{window} (history up to \{(window - 1) / 2} frames, edge policy: shrink window at sequence head)",
+    )
+  }
   if !@fs.path_exists(output_dir) {
     @fs.create_dir(output_dir)
   }
   let processor = create_processor(args)
-  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~)
+  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~, window~)
   let started = @env.now()
   for i in 0..<count {
     let frame_started = @env.now()
@@ -294,7 +307,13 @@ fn run_upscale(args : Array[String]) -> Unit raise {
   let scale = int_flag(args, "--scale", 2)
   let sharpen = double_flag(args, "--sharpen", 0.6)
   let temporal = double_flag(args, "--temporal", 0.0)
+  let window = int_flag(args, "--window", 3)
   let image = @core.parse_ppm(@fs.read_file(input))
+  if window != 1 {
+    println(
+      "temporal: single-frame input has no history, window \{window} falls back to 1",
+    )
+  }
   println(
     "input   : " +
     input +
@@ -308,7 +327,7 @@ fn run_upscale(args : Array[String]) -> Unit raise {
   let started = @env.now()
   let result = processor.process(
     image,
-    @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~),
+    @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~, window~),
   )
   let elapsed = @env.now() - started
   let ppm = @core.encode_ppm(result)
@@ -334,6 +353,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   let scale = int_flag(args, "--scale", 2)
   let sharpen = double_flag(args, "--sharpen", 0.6)
   let temporal = double_flag(args, "--temporal", 0.2)
+  let window = int_flag(args, "--window", 3)
   let files : Array[String] = []
   for name in @fs.read_dir(input_dir) {
     if name.has_suffix(".ppm") {
@@ -346,7 +366,12 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   if !@fs.path_exists(output_dir) {
     @fs.create_dir(output_dir)
   }
-  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~)
+  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~, window~)
+  if temporal > 0.0 && window > 1 {
+    println(
+      "temporal: window=\{window} (history up to \{(window - 1) / 2} frames, edge policy: shrink window at sequence head)",
+    )
+  }
   let quiet = match flag_value(args, "--quiet") {
     Some(_) => true
     None => false
@@ -417,9 +442,10 @@ fn run_bench(args : Array[String]) -> Unit raise {
   let iters = int_flag(args, "--iters", 10)
   let sharpen = double_flag(args, "--sharpen", 0.6)
   let temporal = double_flag(args, "--temporal", 0.0)
+  let window = int_flag(args, "--window", 3)
   let frame = synthetic_frame(width, height)
   let processor = create_processor(args)
-  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~)
+  let options = @gpu.UpscaleOptions::new(scale~, sharpen~, temporal~, window~)
   ignore(processor.process(frame, options))
   processor.reset_temporal()
   let started = @env.now()
