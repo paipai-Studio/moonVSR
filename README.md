@@ -77,6 +77,10 @@ main.exe upscale --in-dir frames/ --out-dir out2/ --config effective.cfg  # 复�
 main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --sharpen 0.6 --roi 40,30,240,120
 
+# 画质档位（FR-15）：速度优先 / 均衡 / 画质优先；显式参数覆盖档位内对应项
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --quality quality
+main.exe quality    # 打印三档参数模板与说明
+
 # 指定后端 / 基准测试
 main.exe upscale ... --engine webgpu
 main.exe bench --width 1280 --height 720 --scale 2 --iters 100 --engine cuda
@@ -158,7 +162,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 40 个：core 21 + webgpu 5 + cuda 8 + main 6
+moon test --target native      # 单元测试 49 个：core 21 + webgpu 6 + cuda 12 + main 10
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
@@ -171,6 +175,7 @@ tools/window_matrix.sh            # FR-11 时序窗口 1/3/5/7 与边界收缩�
 tools/config_matrix.sh            # FR-12 模型/tile/配置绑定与可复现
 tools/tile_matrix.sh              # FR-13 大分辨率 tile 推理不崩溃、拼接无缝
 tools/roi_matrix.sh               # FR-14 ROI 区域超分（ROI 外保持原始内容）
+tools/quality_matrix.sh           # FR-15 画质档位 speed/balanced/quality 模板与覆盖优先级
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -513,6 +518,44 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.3 --roi 40,30,240,120
 | R09 | config roi 键 + config-out 复现（md5 一致） | PASS |
 
 实测 **FR-14：11/11 通过**（CUDA 后端真机执行）。单元测试覆盖：validate roi 校验（非法值拒绝）、CUDA ROI 内与全帧逐像素一致（maxdiff=0）、ROI+tiles 与整块 ROI 一致（全帧 maxdiff=0）、越界/空 ROI 拒绝。
+
+### 画质档位（FR-15）
+
+`--quality speed|balanced|quality`（默认 balanced）把「模型 + 锐化 + 时序 + 窗口」打包成三档参数模板，`main.exe quality` 随时打印档位模板与说明。显式 `--model/--sharpen/--temporal/--window` 与配置文件条目覆盖档位内的对应项；`scale/tile/roi/engine` 不受档位影响。优先级：显式 CLI flag > config 条目 > 档位模板 > 内置默认。
+
+| 档位 | model | sharpen | temporal | window | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| speed（速度优先） | fast | 0.0 | 0.0 | 1 | 纯 Lanczos3 重采样，无锐化无时序融合，批量转码最快 |
+| balanced（均衡，默认） | default | 0.6 | 0.2 | 3 | 中等边缘锐化 + 3 帧时序融合，通用场景 |
+| quality（画质优先） | default | 0.8 | 0.35 | 5 | 更强锐化 + 5 帧时序融合抑闪烁/噪声，存档级 |
+
+balanced 的 temporal=0.2 是帧序列路径的默认值（单帧/raw/bench 路径保持 temporal=0.0）；`--quality` 进入流水线配置（摘要行 `quality=`、config 键 `quality`、config-out 回写、ffmpeg_vsr.sh 透传并在视频管线侧同样支持显式覆盖）。
+
+```bash
+# 画质档位（FR-15）
+main.exe quality                                            # 打印三档参数模板与说明
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --quality speed
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --quality quality \
+    --sharpen 0.9                                           # 显式值覆盖档位内对应项
+tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --quality speed      # 视频管线省略可选参数时档位生效
+```
+
+验收脚本 `tools/quality_matrix.sh`（CUDA A16 真机）实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| Q01/Q02 | usage 与 `quality` 子命令列出三档参数模板与说明 | PASS |
+| Q03 | speed 档 == 显式 model=fast sharpen=0 temporal=0 window=1（maxdiff=0） | PASS |
+| Q04 | balanced 档 == 显式 sharpen=0.6 temporal=0.2 window=3（maxdiff=0） | PASS |
+| Q05 | quality 档 == 显式 sharpen=0.8 temporal=0.35 window=5（maxdiff=0） | PASS |
+| Q06 | 显式 flag 覆盖档位值（--quality speed + 显式参数 == 显式参数输出） | PASS |
+| Q07/Q08 | config `quality` 键生效；CLI --quality 覆盖 config（摘要行 quality=quality） | PASS |
+| Q09 | speed != quality（档位真实生效，maxdiff=39） | PASS |
+| Q10/Q11 | 负向 --quality bogus / config quality=bogus 明确拒绝 | PASS |
+| Q12 | config-out 保存 quality 键，回读复现逐像素一致 | PASS |
+| Q13 | 视频端到端 --quality speed（preset 展开进阶段日志 + 帧数/分辨率断言） | PASS |
+
+实测 **FR-15：15/15 通过**（CUDA 后端真机执行）。单元测试覆盖：三档模板取值、显式 flag 覆盖 preset、config quality 键覆盖 preset、CLI 覆盖 config、未知档位拒绝（CLI 与 config 双路径）。
 
 FR-11 单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
 

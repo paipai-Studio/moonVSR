@@ -14,6 +14,14 @@ fn usage() -> String {
     #|          <fmt>: rgb24|bgr24|rgba|bgra|yuv420p|yuv422p|yuv444p|nv12
     #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
     #|  bench [--width 320] [--height 180] [--scale 2] [--iters 10]
+    #|  quality                                 print the FR-15 quality preset table
+    #|
+    #|quality presets (FR-15), applies to every upscale/bench command:
+    #|  --quality speed|balanced|quality
+    #|    speed    : model=fast    sharpen=0.0 temporal=0.0  window=1 — pure resample, fastest
+    #|    balanced : model=default sharpen=0.6 temporal=0.2  window=3 — default, general use
+    #|    quality  : model=default sharpen=0.8 temporal=0.35 window=5 — archival-grade
+    #|  explicit flags and config entries override the preset values.
     #|
     #|pipeline config (FR-12), applies to every upscale/bench command:
     #|  --model default|fast   operator preset; fast = pure Lanczos3 (sharpen/temporal 0
@@ -271,7 +279,7 @@ fn parse_roi(s : String) -> (Int32, Int32, Int32, Int32)? raise {
 }
 
 /// Effective pipeline configuration (FR-12). Priority: explicit CLI flag >
-/// --config file entry > model preset default.
+/// --config file entry > quality preset (FR-15) > builtin default.
 pub struct PipelineConfig {
   model : String
   engine : String
@@ -281,6 +289,38 @@ pub struct PipelineConfig {
   window : Int32
   tile : Int32
   roi : (Int32, Int32, Int32, Int32)?
+  quality : String
+}
+
+///|
+/// Parses --quality / config "quality" values (FR-15).
+fn parse_quality_name(name : String) -> String raise {
+  if name == "speed" || name == "balanced" || name == "quality" {
+    name
+  } else {
+    raise Failure::Failure(
+      "unknown quality preset: \{name} (available: speed, balanced, quality)",
+    )
+  }
+}
+
+///|
+/// FR-15 quality preset template: (model, sharpen, temporal, window).
+/// balanced keeps the historical per-path temporal default so the default
+/// behaviour is unchanged. `main.exe quality` prints the human summary.
+fn quality_preset(
+  name : String,
+  default_temporal : Double,
+) -> (String, Double, Double, Int32) raise {
+  match name {
+    "speed" => ("fast", 0.0, 0.0, 1)
+    "balanced" => ("default", 0.6, default_temporal, 3)
+    "quality" => ("default", 0.8, 0.35, 5)
+    other =>
+      raise Failure::Failure(
+        "unknown quality preset: \{other} (available: speed, balanced, quality)",
+      )
+  }
 }
 
 ///|
@@ -288,40 +328,70 @@ fn resolve_config(
   args : Array[String],
   default_temporal : Double,
 ) -> PipelineConfig raise {
-  let mut model = "default"
+  // FR-15: quality preset layer sits between the builtin defaults and the
+  // explicit overrides. Priority: explicit CLI flag > --config entry >
+  // quality preset template (default: balanced = historical defaults).
+  let mut quality = "balanced"
   let mut engine = "auto"
   let mut scale = 2
-  let mut sharpen = 0.6
-  let mut sharpen_set = false
-  let mut temporal = default_temporal
-  let mut temporal_set = false
-  let mut window = 3
   let mut tile = 0
   let mut roi : (Int32, Int32, Int32, Int32)? = None
+  let mut cfg_model : String? = None
+  let mut cfg_sharpen : Double? = None
+  let mut cfg_temporal : Double? = None
+  let mut cfg_window : Int32? = None
   match flag_value(args, "--config") {
     Some(path) => {
       let data = @fs.read_file(path)
       for pair in parse_config_bytes(data) {
         let (key, value) = pair
         match key {
-          "model" => model = parse_model_name(value)
+          "quality" => quality = parse_quality_name(value)
+          "model" => cfg_model = Some(parse_model_name(value))
           "engine" => engine = parse_engine_name(value)
           "scale" => scale = parse_int(value)
-          "sharpen" => {
-            sharpen = parse_double(value)
-            sharpen_set = true
-          }
-          "temporal" => {
-            temporal = parse_double(value)
-            temporal_set = true
-          }
-          "window" => window = parse_int(value)
+          "sharpen" => cfg_sharpen = Some(parse_double(value))
+          "temporal" => cfg_temporal = Some(parse_double(value))
+          "window" => cfg_window = Some(parse_int(value))
           "tile" => tile = parse_int(value)
           "roi" => roi = parse_roi(value)
           other => raise Failure::Failure("unknown config key: \{other}")
         }
       }
     }
+    None => ()
+  }
+  match flag_value(args, "--quality") {
+    Some(v) => quality = parse_quality_name(v)
+    None => ()
+  }
+  let (pm, ps, pt, pw) = quality_preset(quality, default_temporal)
+  let mut model = pm
+  let mut sharpen = ps
+  let mut temporal = pt
+  let mut window = pw
+  let mut sharpen_set = false
+  let mut temporal_set = false
+  match cfg_model {
+    Some(m) => model = m
+    None => ()
+  }
+  match cfg_sharpen {
+    Some(v) => {
+      sharpen = v
+      sharpen_set = true
+    }
+    None => ()
+  }
+  match cfg_temporal {
+    Some(v) => {
+      temporal = v
+      temporal_set = true
+    }
+    None => ()
+  }
+  match cfg_window {
+    Some(v) => window = v
     None => ()
   }
   match flag_value(args, "--model") {
@@ -370,7 +440,7 @@ fn resolve_config(
       temporal = 0.0
     }
   }
-  { model, engine, scale, sharpen, temporal, window, tile, roi }
+  { model, engine, scale, sharpen, temporal, window, tile, roi, quality }
 }
 
 ///|
@@ -379,7 +449,7 @@ fn PipelineConfig::summary(self : PipelineConfig) -> String {
     Some((rx, ry, rw, rh)) => "roi=\{rx},\{ry},\{rw},\{rh}"
     None => "roi=off"
   }
-  "config  : model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} window=\{self.window} tile=\{self.tile} \{roi_txt}"
+  "config  : quality=\{self.quality} model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} window=\{self.window} tile=\{self.tile} \{roi_txt}"
 }
 
 ///|
@@ -398,6 +468,7 @@ fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
     None => "off"
   }
   let text = "# moonVSR pipeline config (FR-12)\n" +
+    "quality = \{cfg.quality}\n" +
     "model = \{cfg.model}\n" +
     "engine = \{cfg.engine}\n" +
     "scale = \{cfg.scale}\n" +
@@ -472,6 +543,27 @@ fn create_processor(engine : String) -> Processor raise {
     return WebGpu(@gpu.GpuUpscaler::create(ctx))
   }
   raise Failure::Failure("unknown engine: " + engine)
+}
+
+///|
+/// FR-15: print the quality preset templates with their rationale. The
+/// balanced row shows the sequence-mode temporal default (single-frame and
+/// bench paths keep temporal=0.0 unless a preset overrides it).
+fn run_quality() -> Unit {
+  println("quality presets (FR-15) - apply with --quality <name> on upscale/bench;")
+  println("explicit --model/--sharpen/--temporal/--window flags and config entries")
+  println("override any preset value. scale/tile/roi/engine stay user-controlled.")
+  println("")
+  println("speed    : model=fast    sharpen=0.0 temporal=0.0  window=1")
+  println("           speed first - pure Lanczos3 resample, no sharpening, no")
+  println("           temporal fusion; fastest, best for batch transcodes.")
+  println("balanced : model=default sharpen=0.6 temporal=0.2  window=3")
+  println("           balanced - moderate edge sharpening + 3-frame temporal")
+  println("           fusion; the default preset for general use (single-frame")
+  println("           and bench paths keep temporal=0.0).")
+  println("quality  : model=default sharpen=0.8 temporal=0.35 window=5")
+  println("           quality first - stronger sharpening + 5-frame temporal")
+  println("           fusion for flicker/noise suppression; archival-grade.")
 }
 
 ///|
@@ -764,6 +856,8 @@ fn main {
   try {
     if command == "probe" {
       run_probe()
+    } else if command == "quality" {
+      run_quality()
     } else if command == "upscale" {
       match flag_value(args, "--in-raw") {
         Some(_) => run_upscale_raw(args)

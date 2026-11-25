@@ -11,6 +11,7 @@
 #   --window 1|3|5|7                        temporal window size (FR-11, default 3;
 #                                           sequence heads shrink the window when history is short)
 #   --model default|fast                    operator preset (FR-12; fast = pure Lanczos3)
+#   --quality speed|balanced|quality        quality preset template (FR-15; explicit flags win)
 #   --tile 0|<32..2048>                     tile edge in output pixels (FR-12, 0 = off)
 #   --roi x,y,w,h                           region of interest in source pixels (FR-14);
 #                                           ROI is super-resolved, rest keeps un-enhanced content
@@ -25,6 +26,7 @@
 #
 # examples:
 #   tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 0.6 0.2
+#   tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --quality quality
 #   tools/ffmpeg_vsr.sh in.mkv out_2x.mp4 4 0.6 0.2 --audio 1
 #   tools/ffmpeg_vsr.sh in.mkv out_2x.mp4 4 0.6 0.2 --audio 0,2
 #   tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 0.6 0.2 --audio none
@@ -38,10 +40,24 @@ fi
 IN="$1"
 OUT="$2"
 SCALE="$3"
-SHARPEN="${4:-0.6}"
-TEMPORAL="${5:-0.2}"
+# positional [sharpen] [temporal] are optional; values starting with "--" are
+# options and must not be swallowed (e.g. "in out 2 --quality speed").
+SHARPEN="0.6"
+TEMPORAL="0.2"
+HAVE_SHARPEN=0
+HAVE_TEMPORAL=0
+POS_COUNT=3
+if [ $# -ge 4 ] && [ "${4:0:2}" != "--" ]; then
+  SHARPEN="$4"; HAVE_SHARPEN=1; POS_COUNT=4
+  if [ $# -ge 5 ] && [ "${5:0:2}" != "--" ]; then
+    TEMPORAL="$5"; HAVE_TEMPORAL=1; POS_COUNT=5
+  fi
+fi
 WINDOW="3"
+HAVE_WINDOW=0
 MODEL="default"
+HAVE_MODEL=0
+QUALITY="balanced"
 TILE="0"
 ROI=""
 CONFIG=""
@@ -52,9 +68,7 @@ START_FRAME=""
 END_FRAME=""
 RANGE_MODE=0
 
-shift_count=5
-[ $# -lt 5 ] && shift_count=$#
-shift "$shift_count"
+shift "$POS_COUNT"
 while [ $# -gt 0 ]; do
   case "$1" in
     --audio) AUDIO="${2:-all}"; shift 2 ;;
@@ -62,8 +76,9 @@ while [ $# -gt 0 ]; do
     --end) END="$2"; shift 2 ;;
     --start-frame) START_FRAME="$2"; shift 2 ;;
     --end-frame) END_FRAME="$2"; shift 2 ;;
-    --window) WINDOW="$2"; shift 2 ;;
-    --model) MODEL="$2"; shift 2 ;;
+    --window) WINDOW="$2"; HAVE_WINDOW=1; shift 2 ;;
+    --model) MODEL="$2"; HAVE_MODEL=1; shift 2 ;;
+    --quality) QUALITY="$2"; shift 2 ;;
     --tile) TILE="$2"; shift 2 ;;
     --roi) ROI="$2"; shift 2 ;;
     --config) CONFIG="$2"; shift 2 ;;
@@ -72,6 +87,25 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+# FR-15 quality preset templates. Explicit positional/option values override the
+# preset entry; the rest comes from the preset (main.exe applies the same
+# precedence, see cmd/main/main.mbt quality_preset).
+case "$QUALITY" in
+  speed)    P_MODEL=fast;    P_SHARPEN=0.0; P_TEMPORAL=0.0;  P_WINDOW=1 ;;
+  balanced) P_MODEL=default; P_SHARPEN=0.6; P_TEMPORAL=0.2;  P_WINDOW=3 ;;
+  quality)  P_MODEL=default; P_SHARPEN=0.8; P_TEMPORAL=0.35; P_WINDOW=5 ;;
+  *) echo "unknown --quality preset: $QUALITY (available: speed, balanced, quality)" >&2; exit 2 ;;
+esac
+
+EFF_MODEL="$P_MODEL"
+if [ "$HAVE_MODEL" = 1 ]; then EFF_MODEL="$MODEL"; fi
+EFF_SHARPEN="$P_SHARPEN"
+if [ "$HAVE_SHARPEN" = 1 ]; then EFF_SHARPEN="$SHARPEN"; fi
+EFF_TEMPORAL="$P_TEMPORAL"
+if [ "$HAVE_TEMPORAL" = 1 ]; then EFF_TEMPORAL="$TEMPORAL"; fi
+EFF_WINDOW="$P_WINDOW"
+if [ "$HAVE_WINDOW" = 1 ]; then EFF_WINDOW="$WINDOW"; fi
 
 for _v in "$START" "$END" "$START_FRAME" "$END_FRAME"; do
   if [ -n "$_v" ] && ! [[ "$_v" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
@@ -249,8 +283,8 @@ else
   ffmpeg -v error -y -i "$IN" -pix_fmt rgb24 -vsync 0 -f image2 -c:v ppm "$WORK/in/frame_%06d.ppm"
 fi
 
-echo "[2/4] GPU super-resolution x$SCALE (sharpen=$SHARPEN temporal=$TEMPORAL window=$WINDOW model=$MODEL tile=$TILE${ROI:+ roi=$ROI}) ..."
-GPU_ARGS=(--scale "$SCALE" --sharpen "$SHARPEN" --temporal "$TEMPORAL" --window "$WINDOW" --model "$MODEL" --tile "$TILE")
+echo "[2/4] GPU super-resolution x$SCALE (quality=$QUALITY sharpen=$EFF_SHARPEN temporal=$EFF_TEMPORAL window=$EFF_WINDOW model=$EFF_MODEL tile=$TILE${ROI:+ roi=$ROI}) ..."
+GPU_ARGS=(--scale "$SCALE" --sharpen "$EFF_SHARPEN" --temporal "$EFF_TEMPORAL" --window "$EFF_WINDOW" --model "$EFF_MODEL" --quality "$QUALITY" --tile "$TILE")
 if [ -n "$ROI" ]; then
   GPU_ARGS+=(--roi "$ROI")
 fi
