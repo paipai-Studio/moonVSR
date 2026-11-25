@@ -567,3 +567,105 @@ test "run infer rejects onnx static output mismatch (FR-21)" {
   }
   inspect(failed, content="true")
 }
+
+///|
+fn bytes_starts_with(data : Bytes, needle : String) -> Bool {
+  let n = needle.length()
+  if data.length() < n {
+    return false
+  }
+  let mut ok = true
+  for i in 0..<n {
+    if data[i] != (needle.unsafe_get(i).to_int() & 0xFF).to_byte() {
+      ok = false
+    }
+  }
+  ok
+}
+
+///|
+test "run infer stamps precision into output ppm header (FR-22)" {
+  let dir = "/tmp/vsr_moonvsr_p22"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let inp = dir + "/in.ppm"
+  let outp = dir + "/out16.ppm"
+  let modelp = dir + "/m.json"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(6, 4))
+  @fs.write_bytes_to_file(modelp, infer_identity_json(2))
+  run_infer([
+    "moonvsr", "infer", "--in", inp, "--out", outp, "--model", modelp,
+    "--precision", "fp16",
+  ])
+  let payload = match read_output_bytes(outp) {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  inspect(bytes_starts_with(payload, "P6\n# precision=fp16\n"), content="true")
+  // the tagged header still parses (dimensions intact)
+  inspect(ppm_plausible(payload, 12, 8), content="true")
+}
+
+///|
+test "run infer rejects invalid precision (FR-22)" {
+  let dir = "/tmp/vsr_moonvsr_p22"
+  let inp = dir + "/in_bad.ppm"
+  let modelp = dir + "/m2.json"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(4, 4))
+  @fs.write_bytes_to_file(modelp, infer_identity_json(2))
+  let failed = try {
+    ignore(
+      run_infer([
+        "moonvsr", "infer", "--in", inp, "--out", dir + "/bad.ppm",
+        "--model", modelp, "--precision", "fp8",
+      ]),
+    )
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("invalid precision \"fp8\"")
+    }
+  }
+  inspect(failed, content="true")
+}
+
+///|
+test "precision switching changes output bytes (FR-22)" {
+  let dir = "/tmp/vsr_moonvsr_p22"
+  let modelp = dir + "/m3.json"
+  @fs.write_bytes_to_file(modelp, infer_identity_json(2))
+  let inp = dir + "/in_p.ppm"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(6, 4))
+  run_infer([
+    "moonvsr", "infer", "--in", inp, "--out", dir + "/o32.ppm",
+    "--model", modelp, "--precision", "fp32",
+  ])
+  run_infer([
+    "moonvsr", "infer", "--in", inp, "--out", dir + "/o8.ppm",
+    "--model", modelp, "--precision", "int8",
+  ])
+  let p32 = match read_output_bytes(dir + "/o32.ppm") {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  let p8 = match read_output_bytes(dir + "/o8.ppm") {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  // different precision tags in headers
+  inspect(bytes_starts_with(p32, "P6\n# precision=fp32\n"), content="true")
+  inspect(bytes_starts_with(p8, "P6\n# precision=int8\n"), content="true")
+  // different payloads: precision switch took effect
+  let mut diff_bytes = 0
+  for i in 0..<p32.length() {
+    if i < p8.length() && p32[i] != p8[i] {
+      diff_bytes = diff_bytes + 1
+    }
+  }
+  inspect(diff_bytes > 0, content="true")
+}

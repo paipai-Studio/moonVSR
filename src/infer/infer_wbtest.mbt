@@ -331,3 +331,94 @@ test "image tensor bridge roundtrip preserves rgb" {
   }
   inspect(bad_channels, content="true")
 }
+
+///|
+test "precision parse validates modes (FR-22)" {
+  inspect(Precision::parse("fp32").label(), content="fp32")
+  inspect(Precision::parse("fp16").label(), content="fp16")
+  inspect(Precision::parse("int8").label(), content="int8")
+  let bad = try {
+    ignore(Precision::parse("fp8"))
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("invalid precision") && text.contains("fp32, fp16, int8")
+    }
+  }
+  inspect(bad, content="true")
+}
+
+///|
+test "fp16 quantization preserves representable values and bounds error (FR-22)" {
+  inspect(quantize_fp16(0.0) == 0.0, content="true")
+  inspect(quantize_fp16(120.0) == 120.0, content="true")
+  inspect(quantize_fp16(255.0) == 255.0, content="true")
+  inspect(quantize_fp16(100.0) == 100.0, content="true")
+  // non-grid value: relative error bounded by the 10-bit mantissa grid
+  let q = quantize_fp16(0.3)
+  let err = (q - 0.3).abs() / 0.3
+  inspect(err < 0.001, content="true")
+  // symmetric on negatives
+  inspect(quantize_fp16(-2.7) < 0.0, content="true")
+  let q2 = quantize_fp16(-2.7)
+  inspect((q2 + 2.7).abs() < 0.01, content="true")
+}
+
+///|
+test "int8 quantization uses the 127-level grid (FR-22)" {
+  let vals = [0.0, 64.0, 255.0]
+  let s = int8_scale(vals)
+  inspect(s > 2.0 && s < 2.01, content="true")
+  inspect(quantize_int8(0.0, s) == 0.0, content="true")
+  inspect(quantize_int8(255.0, s) == 255.0, content="true")
+  let q = quantize_int8(64.0, s)
+  inspect((q - 64.0).abs() <= s / 2.0, content="true")
+  inspect(quantize_int8(9999.0, 1.0) == 127.0, content="true")
+  inspect(quantize_int8(-9999.0, 1.0) == -127.0, content="true")
+  inspect(apply_precision(vals, Fp32)[2] == 255.0, content="true")
+  inspect(apply_precision(vals, Fp32)[0] == 0.0, content="true")
+  inspect(apply_precision(vals, Int8)[0] == 0.0, content="true")
+  inspect(apply_precision(vals, Int8)[2] == 255.0, content="true")
+}
+
+///|
+test "sample adapter precision switching changes output (FR-22)" {
+  let json = "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"unsharp\",\"scale\":2,\"kernel\":[[0,-0.25,0],[-0.25,2,-0.25],[0,-0.25,0]],\"mix\":0.4}"
+  let path = "/tmp/vsr_p22_model.json"
+  @fs.write_bytes_to_file(path, json_bytes(json))
+  let img = @core.Image::blank(6, 4)
+  for y in 0..<4 {
+    for x in 0..<6 {
+      img.set_rgb(x, y, x * 40, y * 60, (x * y * 31) % 251)
+    }
+  }
+  let c32 = SampleAdapter::create_with_precision(Fp32)
+  let a32 : &InferenceAdapter = c32
+  let h32 = try! a32.load_model(path)
+  let o32 = try! infer_frame(a32, h32, img, SAMPLE_INPUT_NAME)
+  let c16 = SampleAdapter::create_with_precision(Fp16)
+  let a16 : &InferenceAdapter = c16
+  let h16 = try! a16.load_model(path)
+  let o16 = try! infer_frame(a16, h16, img, SAMPLE_INPUT_NAME)
+  let c8 = SampleAdapter::create_with_precision(Int8)
+  let a8 : &InferenceAdapter = c8
+  let h8 = try! a8.load_model(path)
+  let o8 = try! infer_frame(a8, h8, img, SAMPLE_INPUT_NAME)
+  // switching takes effect: int8 diverges from the fp32 reference
+  let d8 = try! @core.max_abs_diff(o8, o32)
+  inspect(d8 > 0, content="true")
+  // fp16 stays bounded (quantization-level deviation)
+  let d16 = try! @core.max_abs_diff(o16, o32)
+  inspect(d16 <= 1, content="true")
+  // precision label surfaces through describe
+  inspect(a16.describe().contains("[fp16]"), content="true")
+  inspect(a8.describe().contains("[int8]"), content="true")
+  inspect(a32.describe().contains("[fp32]"), content="true")
+  try! a32.release_model(h32)
+  try! a32.release()
+  try! a16.release_model(h16)
+  try! a16.release()
+  try! a8.release_model(h8)
+  try! a8.release()
+}

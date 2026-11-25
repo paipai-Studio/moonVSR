@@ -36,6 +36,10 @@ def read_ppm(path):
     while len(vals) < 3:
         while data[pos:pos + 1].isspace():
             pos += 1
+        if data[pos:pos + 1] == b"#":
+            while data[pos:pos + 1] not in (b"", b"\n"):
+                pos += 1
+            continue
         start = pos
         while not data[pos:pos + 1].isspace():
             pos += 1

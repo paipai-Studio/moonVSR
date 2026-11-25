@@ -521,3 +521,42 @@ test "opset imports are surfaced in the summary" {
   inspect(s.contains("ai.onnx:18"), content="true")
   inspect(s.contains("model_version 3"), content="true")
 }
+
+///|
+test "onnx precision switching is reflected in identity outputs (FR-22)" {
+  let path = "/tmp/vsr_onnx_p22.onnx"
+  tb_write(path, tb_model(8L, 1L, tb_nchw_graph()))
+  let dims = [1, 3, 1, 1]
+  // payload with non-grid values so quantization visibly changes output
+  let data = [1.0, 100.3, 254.0]
+  let t_in = try! @infer.Tensor::make(dims, data)
+  let c32 = OnnxAdapter::create_with_precision(@infer.Precision::fp32())
+  let a32 : &@infer.InferenceAdapter = c32
+  let h32 = try! a32.load_model(path)
+  try! a32.set_input(h32, "frame", t_in)
+  let o32 = try! a32.run(h32)
+  inspect(o32[0].data[1] == 100.3, content="true")
+  let c8 = OnnxAdapter::create_with_precision(@infer.Precision::int8())
+  let a8 : &@infer.InferenceAdapter = c8
+  let h8 = try! a8.load_model(path)
+  try! a8.set_input(h8, "frame", t_in)
+  let o8 = try! a8.run(h8)
+  // 1.0 lands on the grid at scale 2.0: round(1.0/2.0)=1 -> 2.0
+  inspect(o8[0].data[0] == 2.0, content="true")
+  let d8 = (o8[0].data[1] - 100.3).abs()
+  inspect(d8 > 0.0, content="true")
+  let c16 = OnnxAdapter::create_with_precision(@infer.Precision::fp16())
+  let a16 : &@infer.InferenceAdapter = c16
+  let h16 = try! a16.load_model(path)
+  try! a16.set_input(h16, "frame", t_in)
+  let o16 = try! a16.run(h16)
+  let d16 = (o16[0].data[1] - 100.3).abs()
+  inspect(d16 < 0.1, content="true")
+  inspect(a16.describe().contains("[fp16]"), content="true")
+  try! a32.release_model(h32)
+  try! a32.release()
+  try! a8.release_model(h8)
+  try! a8.release()
+  try! a16.release_model(h16)
+  try! a16.release()
+}

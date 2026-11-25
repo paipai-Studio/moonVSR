@@ -34,8 +34,10 @@ type LoadedOnnx
 pub struct OnnxAdapter {
   released : @ref.Ref[Bool]
   slots : @ref.Ref[Array[LoadedOnnx?]]
+  precision : @infer.Precision
 }
 pub fn OnnxAdapter::create() -> Self
+pub fn OnnxAdapter::create_with_precision(@infer.Precision) -> Self
 pub fn OnnxAdapter::io_summary(Self, @infer.ModelHandle) -> String raise
 pub fn OnnxAdapter::model_summary(Self, @infer.ModelHandle) -> String raise
 pub fn OnnxAdapter::primary_input_name(Self, @infer.ModelHandle) -> String raise

@@ -97,14 +97,13 @@ run_flat_case() { # id desc w h value model
     printf '%-5s %-44s %s\n' "$id" "$desc" "$detail"
     FAILED=$((FAILED + 1)); FAIL_LIST+=("$id: $detail"); return
   fi
-  detail="$(python3 - "$out" $((w * 2)) $((h * 2)) "$v" <<'PYEOF'
-import sys, re
+  detail="$(PYTHONPATH="$ROOT/tools/lib" python3 - "$out" $((w * 2)) $((h * 2)) "$v" <<'PYEOF'
+import sys
+from verify_range import read_ppm
 path, W, H, v = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-data = open(path, "rb").read()
-m = re.match(rb'P6\n(\d+) (\d+)\n255\n', data)
-if not m or int(m.group(1)) != W or int(m.group(2)) != H:
-    print(f"size mismatch: {m and (int(m.group(1)), int(m.group(2)))} vs {W}x{H}"); sys.exit(1)
-px = data[m.end():]
+w, h, px = read_ppm(path)
+if (w, h) != (W, H):
+    print(f"size mismatch: {w}x{h} vs {W}x{H}"); sys.exit(1)
 expected = bytes([v, v, v]) * (W * H)
 if px != expected:
     diffs = sum(1 for i in range(len(px)) if px[i] != expected[i % len(expected)])

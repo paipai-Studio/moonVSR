@@ -15,11 +15,14 @@ fn usage() -> String {
     #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
     #|  bench [--width 320] [--height 180] [--scale 2] [--iters 10]
     #|  quality                                 print the FR-15 quality preset table
-    #|  infer --in <in.ppm> --out <out.ppm> --model <model.json|model.onnx> [--scale N]
-    #|                                          run the FR-20 unified inference adapter
+    #|  infer --in <in.ppm> --out <out.ppm> --model <model.json|model.onnx>
+    #|        [--scale N] [--precision fp32|fp16|int8]
+    #|                                          run the unified inference adapter
     #|                                          interface (load -> set_input -> run ->
     #|                                          release); FR-21 adds ONNX model loading
-    #|                                          with version + IO shape auto-validation
+    #|                                          with version + IO shape auto-validation;
+    #|                                          FR-22 adds numeric precision modes with
+    #|                                          the mode stamped into output + log
     #|
     #|quality presets (FR-15), applies to every upscale/bench command:
     #|  --quality speed|balanced|quality
@@ -103,6 +106,18 @@ fn ppm_plausible(data : Bytes, expect_w : Int32, expect_h : Int32) -> Bool {
       data[pos] == b'\t' ||
       data[pos] == b'\r') {
       pos = pos + 1
+    }
+    while pos < n && data[pos] == b'#' {
+      while pos < n && data[pos] != b'\n' {
+        pos = pos + 1
+      }
+      while pos < n &&
+        (data[pos] == b'\n' ||
+        data[pos] == b' ' ||
+        data[pos] == b'\t' ||
+        data[pos] == b'\r') {
+        pos = pos + 1
+      }
     }
     if pos >= n || data[pos] < b'0' || data[pos] > b'9' {
       return false
@@ -1143,10 +1158,14 @@ fn path_is_onnx(path : String) -> Bool {
 ///|
 /// Opens a model file through the matching adapter. ".onnx" goes to the
 /// ONNX loader (version + IO shape auto-validated, NCHW); other files use
-/// the FR-20 sample JSON model (NHWC).
-fn open_model_binding(path : String) -> ModelBinding raise {
+/// the FR-20 sample JSON model (NHWC). `precision` (FR-22) is handed to
+/// the adapter so numeric mode applies from load through execution.
+fn open_model_binding(
+  path : String,
+  precision : @infer.Precision,
+) -> ModelBinding raise {
   if path_is_onnx(path) {
-    let concrete = @onnx.OnnxAdapter::create()
+    let concrete = @onnx.OnnxAdapter::create_with_precision(precision)
     let adapter : &@infer.InferenceAdapter = concrete
     let handle = adapter.load_model(path)
     let summary = try! concrete.model_summary(handle)
@@ -1160,7 +1179,7 @@ fn open_model_binding(path : String) -> ModelBinding raise {
       detail: "\{summary} | \{io}",
     }
   } else {
-    let concrete = @infer.SampleAdapter::create()
+    let concrete = @infer.SampleAdapter::create_with_precision(precision)
     let adapter : &@infer.InferenceAdapter = concrete
     let handle = adapter.load_model(path)
     {
@@ -1174,19 +1193,25 @@ fn open_model_binding(path : String) -> ModelBinding raise {
 }
 
 ///|
-/// FR-20/21: infer command driver. The model JSON (see fixtures/models/)
-/// carries scale, 3x3 kernel and blend weight for the sample format; --scale,
-/// when given, is checked against the actual model output size after inference.
+/// FR-20/21/22: infer command driver. --precision fp32|fp16|int8 selects
+/// the numeric path (FR-22); the chosen mode is applied inside the adapter
+/// and stamped into the output PPM header comment as well as the log.
 fn run_infer(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in")
   let output = required_flag(args, "--out")
   let model_path = required_flag(args, "--model")
   let scale_flag = int_flag(args, "--scale", 0)
+  let precision_s = match flag_value(args, "--precision") {
+    Some(v) => v
+    None => "fp32"
+  }
+  let precision = @infer.Precision::parse(precision_s)
   let image = @core.parse_ppm(@fs.read_file(input))
-  let binding = open_model_binding(model_path)
+  let binding = open_model_binding(model_path, precision)
   println("input   : \{input} (\{image.width}x\{image.height})")
   println("adapter : " + binding.adapter.describe())
   println("model   : \{binding.detail} from \{model_path}")
+  println("precision: \{precision.describe()}")
   let started = @env.now()
   let input_tensor = if binding.nchw {
     @onnx.image_to_tensor_nchw(image)
@@ -1218,7 +1243,7 @@ fn run_infer(args : Array[String]) -> Unit raise {
   println(
     "infer   : set_input(\{binding.input_name} \{input_tensor.shape()}) -> run -> \{outputs[0].shape()} in \{elapsed} ms",
   )
-  let ppm = @core.encode_ppm(result)
+  let ppm = @core.encode_ppm_with_tag(result, "precision=\{precision.label()}")
   @fs.write_bytes_to_file(output, Bytes::from_array(ppm[:]))
   println(
     "output  : " +
@@ -1227,6 +1252,8 @@ fn run_infer(args : Array[String]) -> Unit raise {
     result.width.to_string() +
     "x" +
     result.height.to_string() +
+    ", precision=" +
+    precision.label() +
     ")",
   )
   binding.adapter.release_model(binding.handle)

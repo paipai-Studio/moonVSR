@@ -16,6 +16,8 @@ pub fn decode_raw_frame(RawFormat, Bytes, Int32, Int32, Int32, ColorMatrix, Colo
 
 pub fn encode_ppm(Image) -> Array[Byte]
 
+pub fn encode_ppm_with_tag(Image, String) -> Array[Byte]
+
 pub fn gaussian_blur_3(Image) -> Image
 
 pub fn lanczos3(Double) -> Double

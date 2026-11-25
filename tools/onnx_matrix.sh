@@ -84,14 +84,11 @@ run_pixel_case() { # id desc model
     printf '%-5s %-46s %s\n' "$id" "$desc" "$detail"
     FAILED=$((FAILED + 1)); FAIL_LIST+=("$id: $detail"); return
   fi
-  detail="$(python3 - "$in" "$out" <<'PYEOF'
-import sys, re
-def load(p):
-    data = open(p, "rb").read()
-    m = re.match(rb'P6\n(\d+) (\d+)\n255\n', data)
-    return m.group(1), m.group(2), data[m.end():]
-w1, h1, px1 = load(sys.argv[1])
-w2, h2, px2 = load(sys.argv[2])
+  detail="$(PYTHONPATH="$ROOT/tools/lib" python3 - "$in" "$out" <<'PYEOF'
+import sys
+from verify_range import read_ppm
+w1, h1, px1 = read_ppm(sys.argv[1])
+w2, h2, px2 = read_ppm(sys.argv[2])
 if (w1, h1) != (w2, h2):
     print(f"size changed: {w1}x{h1} -> {w2}x{h2}"); sys.exit(1)
 if px1 != px2:

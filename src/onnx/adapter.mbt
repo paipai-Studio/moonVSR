@@ -1,10 +1,12 @@
 ///|
 /// ONNX models use NCHW layout, so this adapter validates and executes
 /// [1,C,H,W] frame tensors; the bridge converts to/from the pipeline's
-/// packed RGBA images.
+/// packed RGBA images. `precision` selects the numeric path applied to
+/// outputs (FR-22): fp32 passthrough, fp16/int8 quantize-dequantize.
 pub struct OnnxAdapter {
   released : Ref[Bool]
   slots : Ref[Array[LoadedOnnx?]]
+  precision : @infer.Precision
 }
 
 ///|
@@ -21,7 +23,16 @@ pub const ONNX_SUPPORTED_OPS : String = "Identity"
 
 ///|
 pub fn OnnxAdapter::create() -> OnnxAdapter {
-  { released: Ref(false), slots: Ref(([] : Array[LoadedOnnx?])) }
+  OnnxAdapter::create_with_precision(@infer.Precision::fp32())
+}
+
+///|
+pub fn OnnxAdapter::create_with_precision(precision : @infer.Precision) -> OnnxAdapter {
+  {
+    released: Ref(false),
+    slots: Ref(([] : Array[LoadedOnnx?])),
+    precision,
+  }
 }
 
 ///|
@@ -104,23 +115,14 @@ fn validate_output_shape(
 }
 
 ///|
-fn copy_tensor(t : @infer.Tensor) -> @infer.Tensor {
-  let dims : Array[Int32] = []
-  for i in 0..<t.dims.length() {
-    dims.push(t.dims[i])
-  }
-  let data : Array[Double] = []
-  for i in 0..<t.data.length() {
-    data.push(t.data[i])
-  }
-  try! @infer.Tensor::make(dims, data)
-}
-
-///|
 /// Runs the graph with the built-in operator subset: empty graphs or
 /// Identity-only graphs pass the bound input through to every declared
 /// output; anything else is rejected with a runtime-backend hint.
-fn execute_graph(model : OnnxModel, input : @infer.Tensor) -> Array[@infer.Tensor] raise {
+fn execute_graph(
+  model : OnnxModel,
+  input : @infer.Tensor,
+  precision : @infer.Precision,
+) -> Array[@infer.Tensor] raise {
   for i in 0..<model.graph.nodes.length() {
     let node = model.graph.nodes[i]
     if node.op_type != "Identity" {
@@ -129,10 +131,14 @@ fn execute_graph(model : OnnxModel, input : @infer.Tensor) -> Array[@infer.Tenso
       )
     }
   }
+  // FR-22: quantize-dequantize the passthrough payload under the selected
+  // precision so identity execution still reflects the numeric mode.
+  let out_data = @infer.apply_precision(input.data, precision)
   let outputs : Array[@infer.Tensor] = []
   for i in 0..<model.graph.outputs.length() {
     validate_output_shape(model.graph.outputs[i], input.dims)
-    outputs.push(copy_tensor(input))
+    let copy = try! @infer.Tensor::make(input.dims, out_data)
+    outputs.push(copy)
   }
   outputs
 }
@@ -190,7 +196,7 @@ pub impl @infer.InferenceAdapter for OnnxAdapter with fn run(
         "no input tensor bound (call set_input before run)",
       )
   }
-  execute_graph(loaded.model, input)
+  execute_graph(loaded.model, input, self.precision)
 }
 
 ///|
@@ -208,7 +214,7 @@ pub impl @infer.InferenceAdapter for OnnxAdapter with fn describe(self) -> Strin
   if self.released.val {
     "onnx (released)"
   } else {
-    "onnx loader (IR<=\{ONNX_MAX_IR_VERSION}, version + shape auto-validated, ops: \{ONNX_SUPPORTED_OPS}) (FR-21)"
+    "onnx loader (IR<=\{ONNX_MAX_IR_VERSION}, version + shape auto-validated, ops: \{ONNX_SUPPORTED_OPS}) (FR-21) [\{self.precision.label()}]"
   }
 }
 

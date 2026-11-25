@@ -38,9 +38,10 @@ src/gpu/        WebGPU 后端
   shaders.mbt   三个 WGSL 着色器
   context.mbt   Instance / Adapter / Device
   upscaler.mbt  pipeline、bind group、回读
-src/infer/      统一推理适配接口（FR-20）
+src/infer/      统一推理适配接口（FR-20/22）
   adapter.mbt       InferenceAdapter trait（加载/张量输入/推理/释放）
   tensor.mbt        通用张量（[1,H,W,C] 帧布局）
+  precision.mbt     FP32/FP16/INT8 精度模式与量化模拟（FR-22）
   sample_model.mbt  示例 CPU 模型（JSON 权重，双线性 + 3x3 卷积）
   bridge.mbt        Image ↔ Tensor 桥接与单帧端到端驱动
 src/onnx/       ONNX 模型加载（FR-21）
@@ -49,7 +50,7 @@ src/onnx/       ONNX 模型加载（FR-21）
   adapter.mbt       OnnxAdapter（统一接口实现）+ NCHW 桥接
 cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 按格式分发到适配器）
 tools/          demo、视频管线、运行监控、各 FR 验收矩阵脚本
-fixtures/       测试样本（fixtures/models/ 为 FR-20/21 示例模型文件）
+fixtures/       测试样本（fixtures/models/ 为 FR-20/21/22 示例模型文件）
 ```
 
 ## 构建
@@ -179,7 +180,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 94 个：core 21 + webgpu 6 + cuda 12 + main 28 + infer 14 + onnx 13
+moon test --target native      # 单元测试 102 个：core 21 + webgpu 6 + cuda 12 + main 31 + infer 18 + onnx 14
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
@@ -197,6 +198,7 @@ tools/stability_matrix.sh         # FR-16 时域稳定性开关 anti-flicker 与
 tools/resume_matrix.sh            # FR-17 断点续跑（跳过完好帧/重放历史/输出一致）
 tools/infer_matrix.sh             # FR-20 统一推理适配接口接入示例模型端到端
 tools/onnx_matrix.sh              # FR-21 ONNX 加载与版本号/shape 自动校验
+tools/precision_matrix.sh         # FR-22 FP32/FP16/INT8 精度切换与输出标识
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -748,6 +750,61 @@ output  : out.ppm (16x12)
 | X09 | 适配器扩展回归：sample JSON 格式不受影响 | PASS |
 
 实测 **FR-21：9/9 通过**（CUDA 环境真机执行）。单元测试覆盖：varint 编解码往返（含 10 字节负数形式）、截断/垃圾字节拒绝、ModelProto 解析与元数据断言、版本号越界/负版本拒绝、加载期 shape 声明校验（负维度/不支持类型/rank 越界/无输入输出）、绑定期输入校验（未知名字/rank/静态维/动态维放行）、执行期输出 shape 校验、不支持算子拒绝、释放语义、NCHW 桥接往返，以及 CLI 端到端（identity 尺寸保持 + 版本溢出拒绝 + 通道不匹配拒绝 + 静态输出不匹配拒绝）。
+
+### 精度配置（FR-22）
+
+`src/infer/precision.mbt` 定义 FP32/FP16/INT8 三档数值精度，所有推理适配器（sample JSON、ONNX）均可配置：
+
+| 模式 | 数值路径 |
+| --- | --- |
+| `fp32` | 全精度参考路径（默认） |
+| `fp16` | 半精度模拟：权重与中间值舍入到 10 位尾数网格（相对误差 ≤ 2^-11） |
+| `int8` | 对称逐张量量化模拟：权重与激活量化-反量化到 127 级网格，卷积输出舍入到整数 |
+
+**精度切换生效**：量化应用于权重预处理、输入激活、双线性中间值、卷积累加与输出混合五个环节；恒等模型在 fp32 与 int8 下的输出可观察到字节级差异（验收 P04a-c 断言三档输出互不相同），fp16 相对 fp32 的偏差被约束在量化级以内（≤ 1 个灰度级）。
+
+**输出精度标识**（双通道）：
+- 日志行：`precision: fp16 (half-float weight/activation simulation)`；
+- 输出 PPM 头注释：`P6\n# precision=fp16\n<W> <H>\n255\n...`（netpbm 规范允许注释；`parse_ppm`、`ppm_plausible` 与全部 verify 工具均兼容带注释 PPM）。
+
+CLI 用法：
+
+```bash
+# 精度配置端到端（FR-22）
+main.exe infer --in in.ppm --out out.ppm --model model.json --precision fp16
+main.exe infer --in in.ppm --out out.ppm --model model.onnx --precision int8
+```
+
+```
+input   : in.ppm (16x12)
+adapter : sample-cpu / bilinear + 3x3 conv sample model host (FR-20) [fp16]
+model   : sample_unsharp_v1 (moonvsr-sample-model) from model.json
+precision: fp16 (half-float weight/activation simulation)
+infer   : set_input(frame [1,12,16,3]) -> run -> [1,24,32,3] in 1 ms
+output  : out.ppm (32x24, precision=fp16)
+```
+
+适配器接口层面提供 `Precision::parse/label/describe`、`create_with_precision` 构造变体与 `apply_precision` 量化应用函数；FP16 模拟为纯数值实现（指数归一化 + 尾数舍入），INT8 为对称逐张量 scale（max_abs/127），不依赖硬件指令，作为 CPU 参考语义供真实量化后端对齐。
+
+验收脚本 `tools/precision_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| P01 | fp32 显式端到端，日志+PPM 头标识 | PASS |
+| P02 | fp16 端到端，标识正确 | PASS |
+| P03 | int8 端到端，标识正确 | PASS |
+| P04a | fp16 输出与 fp32 不同（切换生效） | PASS |
+| P04b | int8 输出与 fp32 不同 | PASS |
+| P04c | int8 输出与 fp16 不同 | PASS |
+| P05 | ONNX identity + int8：量化生效且标识正确 | PASS |
+| P06 | 省略 --precision 等价 fp32 | PASS |
+| P07 | 负向：无效精度 fp8 → 明确拒绝 | PASS |
+| P08 | 带注释 PPM 被 verify_size 正确解析 | PASS |
+| P09 | 回归：upscale 主流程不受影响 | PASS |
+
+实测 **FR-22：11/11 通过**（CUDA 环境真机执行）。单元测试覆盖：Precision 解析（合法/非法）、FP16 量化性质（网格值不变/相对误差界/负数对称）、INT8 127 级网格与钳制、sample 适配器三档输出差异与 describe 精度标签、ONNX identity 输出精度生效、CLI 标识注入（PPM 头 + 拒绝无效精度 + 切换改变输出字节）。
+
+## 环境说明与限制
 
 ## 环境说明与限制
 

@@ -104,3 +104,37 @@ pub fn encode_ppm(img : Image) -> Array[Byte] {
   }
   out
 }
+
+///|
+/// Serialises an image as a binary PPM with a leading comment line in the
+/// header. FR-22 uses this to tag the numeric precision of the producer,
+/// e.g. tag = "precision=fp16". PPM readers (including parse_ppm and the
+/// verification tooling) skip `#` comments per the Netpbm spec.
+pub fn encode_ppm_with_tag(img : Image, tag : String) -> Array[Byte] {
+  if tag == "" {
+    return encode_ppm(img)
+  }
+  let header = "P6\n# \{tag}\n" +
+    img.width.to_string() +
+    " " +
+    img.height.to_string() +
+    "\n255\n"
+  let header_bytes = @utf8.encode(header)
+  let header_len = header_bytes.length()
+  let payload = img.width * img.height * 3
+  let out : Array[Byte] = Array::make(header_len + payload, b'\x00')
+  for i in 0..<header_len {
+    out[i] = header_bytes[i]
+  }
+  let mut dst = header_len
+  for y in 0..<img.height {
+    for x in 0..<img.width {
+      let i = img.pixel_offset(x, y)
+      out[dst] = img.pixels[i]
+      out[dst + 1] = img.pixels[i + 1]
+      out[dst + 2] = img.pixels[i + 2]
+      dst = dst + 3
+    }
+  }
+  out
+}
