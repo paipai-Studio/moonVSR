@@ -28,6 +28,12 @@ fn usage() -> String {
     #|                          --temporal is given explicitly; on (default) keeps
     #|                          the preset/config/flag values (reduces flicker)
     #|
+    #|checkpoint resume (FR-17), applies to --in-dir / --in-raw runs:
+    #|  --resume                continue an interrupted run: intact output frames
+    #|                          are skipped, truncated/corrupt ones are re-rendered;
+    #|                          the causal history is warmed up so the output
+    #|                          matches an uninterrupted run pixel-for-pixel
+    #|
     #|pipeline config (FR-12), applies to every upscale/bench command:
     #|  --model default|fast   operator preset; fast = pure Lanczos3 (sharpen/temporal 0
     #|                         unless given explicitly)
@@ -57,6 +63,98 @@ fn flag_value(args : Array[String], name : String) -> String? {
     i = i + 1
   }
   None
+}
+
+///|
+/// Presence-only flag lookup (FR-17 `--resume` takes no value).
+fn has_flag(args : Array[String], name : String) -> Bool {
+  let n = args.length()
+  let mut i = 2
+  while i < n {
+    if args[i] == name {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// FR-17 checkpoint resume: a candidate output frame counts as intact only if
+/// it parses as an 8-bit P6 PPM, its declared size matches the expected output
+/// size, and the payload is complete (a truncated write fails the length
+/// check and gets re-rendered).
+fn ppm_plausible(data : Bytes, expect_w : Int32, expect_h : Int32) -> Bool {
+  let n = data.length()
+  if n < 2 || data[0] != b'P' || data[1] != b'6' {
+    return false
+  }
+  let vals : Array[Int32] = []
+  let mut pos = 2
+  while vals.length() < 3 && pos < n {
+    while pos < n &&
+      (data[pos] == b'\n' ||
+      data[pos] == b' ' ||
+      data[pos] == b'\t' ||
+      data[pos] == b'\r') {
+      pos = pos + 1
+    }
+    if pos >= n || data[pos] < b'0' || data[pos] > b'9' {
+      return false
+    }
+    let mut v = 0
+    while pos < n && data[pos] >= b'0' && data[pos] <= b'9' {
+      v = v * 10 + (data[pos] - b'0').to_int()
+      pos = pos + 1
+      if v > 1000000 {
+        return false
+      }
+    }
+    vals.push(v)
+  }
+  if vals.length() < 3 || pos >= n || vals[2] != 255 {
+    return false
+  }
+  if vals[0] != expect_w || vals[1] != expect_h {
+    return false
+  }
+  n - (pos + 1) == vals[0] * vals[1] * 3
+}
+
+///|
+/// Reads an optional file; None when missing or unreadable (resume planning).
+fn read_output_bytes(path : String) -> Bytes? {
+  let mut found : Bytes? = None
+  let ok = try {
+    found = Some(@fs.read_file(path))
+    true
+  } catch {
+    _ => false
+  }
+  if ok {
+    found
+  } else {
+    None
+  }
+}
+
+///|
+/// FR-17: per-frame resume plan - true when the output frame exists and is
+/// intact for the expected output size, false when it must be rendered.
+fn resume_plan(
+  out_dir : String,
+  names : Array[String],
+  expect_w : Int32,
+  expect_h : Int32,
+) -> Array[Bool] {
+  let plan : Array[Bool] = []
+  for name in names {
+    match read_output_bytes(out_dir + "/" + name) {
+      Some(data) => plan.push(ppm_plausible(data, expect_w, expect_h))
+      None => plan.push(false)
+    }
+  }
+  plan
 }
 
 ///|
@@ -686,8 +784,66 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     tile=cfg.tile,
     roi=cfg.roi,
   )
-  let started = @env.now()
+  // FR-17 checkpoint resume for raw sequences (expected output size is known
+  // from --width/--height x scale; output names are out_XXXXXX.ppm).
+  let resume_on = has_flag(args, "--resume")
+  let raw_names : Array[String] = []
   for i in 0..<count {
+    raw_names.push("out_" + zero_pad(i, 6) + ".ppm")
+  }
+  let plan = resume_plan(
+    output_dir,
+    raw_names,
+    width * cfg.scale,
+    height * cfg.scale,
+  )
+  let mut planned_skip = 0
+  for ok in plan {
+    if ok {
+      planned_skip = planned_skip + 1
+    }
+  }
+  if resume_on {
+    if count > 0 && planned_skip == count {
+      println("resume  : all \{count} frames already done, nothing to do")
+    } else if planned_skip > 0 {
+      let mut k = 0
+      while k < count && plan[k] {
+        k = k + 1
+      }
+      println(
+        "resume  : \{planned_skip}/\{count} frames already done, continuing from frame \{k + 1}",
+      )
+    }
+  }
+  let need_warmup = resume_on && cfg.temporal > 0.0 && planned_skip > 0
+  let started = @env.now()
+  let mut done = 0
+  let mut skipped = 0
+  let mut warmed = false
+  for i in 0..<count {
+    if resume_on && plan[i] {
+      skipped = skipped + 1
+      println("frame \{i + 1}/\{count} | skipped (already done)")
+      continue
+    }
+    if !warmed && need_warmup && i > 0 {
+      // Raw paths rebuild the causal history the same way as --in-dir: replay
+      // every previous frame so the history matches an uninterrupted run.
+      for widx in 0..<i {
+        let img = @core.decode_raw_frame(
+          raw,
+          data,
+          widx * frame_size,
+          width,
+          height,
+          matrix,
+          range,
+        )
+        ignore(processor.process(img, options))
+      }
+      warmed = true
+    }
     let frame_started = @env.now()
     let frame = @core.decode_raw_frame(
       raw,
@@ -705,11 +861,17 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       Bytes::from_array(ppm[:]),
     )
     let frame_ms = @env.now() - frame_started
+    done = done + 1
     println("frame \{i + 1}/\{count} | \{frame_ms} ms | raw -> ppm")
   }
   let elapsed = @env.now() - started
+  let skip_txt = if skipped > 0 {
+    " | \{skipped} skipped"
+  } else {
+    ""
+  }
   println(
-    "summary : \{count} frames | total \{elapsed} ms | out \{output_dir}",
+    "summary : \{count} frames | total \{elapsed} ms | out \{output_dir}\{skip_txt}",
   )
   processor.release()
 }
@@ -798,12 +960,63 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     None => false
   }
   let total = files.length()
+  // FR-17 checkpoint resume: the expected output size comes from the first
+  // input frame (output = whole frame scaled; ROI keeps full-frame output).
+  let resume_on = has_flag(args, "--resume")
+  let mut expect_w = 0
+  let mut expect_h = 0
+  if total > 0 {
+    let first = @core.parse_ppm(@fs.read_file(input_dir + "/" + files[0]))
+    expect_w = first.width * cfg.scale
+    expect_h = first.height * cfg.scale
+  }
+  let plan = resume_plan(output_dir, files, expect_w, expect_h)
+  let mut planned_skip = 0
+  for ok in plan {
+    if ok {
+      planned_skip = planned_skip + 1
+    }
+  }
+  if resume_on {
+    if total > 0 && planned_skip == total {
+      println("resume  : all \{total} frames already done, nothing to do")
+    } else if planned_skip > 0 {
+      let mut k = 0
+      while k < total && plan[k] {
+        k = k + 1
+      }
+      println(
+        "resume  : \{planned_skip}/\{total} frames already done, continuing from frame \{k + 1}",
+      )
+    }
+  }
+  let need_warmup = resume_on && cfg.temporal > 0.0 && planned_skip > 0
   let started = @env.now()
   let mut done = 0
+  let mut skipped = 0
+  let mut warmed = false
   let mut total_ms : UInt64 = 0UL
   let mut min_ms : UInt64 = 0UL
   let mut max_ms : UInt64 = 0UL
-  for name in files {
+  for idx in 0..<total {
+    let name = files[idx]
+    if resume_on && plan[idx] {
+      skipped = skipped + 1
+      if !quiet {
+        println("frame \{idx + 1}/\{total} | skipped (already done)")
+      }
+      continue
+    }
+    if !warmed && need_warmup && idx > 0 {
+      // Re-process every previous frame (dropping their output) so the
+      // processor's causal history is rebuilt exactly as an uninterrupted
+      // run would have it; the resumed output stays pixel-identical.
+      for widx in 0..<idx {
+        let img = @core.parse_ppm(@fs.read_file(input_dir + "/" + files[widx]))
+        ignore(processor.process(img, options))
+      }
+      warmed = true
+    }
     let frame_started = @env.now()
     let image = @core.parse_ppm(@fs.read_file(input_dir + "/" + name))
     let result = processor.process(image, options)
@@ -834,8 +1047,13 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   } else {
     0.0
   }
+  let skip_txt = if skipped > 0 {
+    " | \{skipped} skipped"
+  } else {
+    ""
+  }
   println(
-    "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{cfg.scale}",
+    "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{cfg.scale}\{skip_txt}",
   )
   processor.release()
 }

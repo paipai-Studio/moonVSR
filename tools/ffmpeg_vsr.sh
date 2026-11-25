@@ -18,6 +18,8 @@
 #   --roi x,y,w,h                           region of interest in source pixels (FR-14);
 #                                           ROI is super-resolved, rest keeps un-enhanced content
 #   --config <file>                         load key = value pipeline config
+#   --resume                                continue an interrupted run (FR-17):
+#                                           intact output frames are skipped
 #   --skip-verify                            skip the output consistency check
 #
 # HDR (FR-06): HDR10 / HLG inputs are detected and reported explicitly; metadata
@@ -64,6 +66,7 @@ ANTIFLICKER="on"
 TILE="0"
 ROI=""
 CONFIG=""
+RESUME=0
 AUDIO="all"
 START=""
 END=""
@@ -86,6 +89,7 @@ while [ $# -gt 0 ]; do
     --tile) TILE="$2"; shift 2 ;;
     --roi) ROI="$2"; shift 2 ;;
     --config) CONFIG="$2"; shift 2 ;;
+    --resume) RESUME=1; shift ;;
     --skip-verify) SKIP_VERIFY=1; shift ;;
     -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -155,8 +159,17 @@ command -v ffmpeg >/dev/null || { echo "ffmpeg is required" >&2; exit 1; }
 command -v ffprobe >/dev/null || { echo "ffprobe is required" >&2; exit 1; }
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/in" "$WORK/out"
+# FR-17: the super-resolution frame cache is bound to the output file and
+# survives the run so --resume can skip already-rendered frames. Without
+# --resume the cache starts empty and is cleaned up on exit. --resume assumes
+# the same input (the cache is per-output-file, not per-input).
+FRAME_CACHE="${OUT}.frames_cache"
+mkdir -p "$FRAME_CACHE/in" "$FRAME_CACHE/out"
+if [ "$RESUME" != 1 ]; then
+  rm -rf "$FRAME_CACHE/out"
+  mkdir -p "$FRAME_CACHE/out"
+fi
+trap 'rm -rf "$WORK"; if [ "$RESUME" != 1 ]; then rm -rf "$FRAME_CACHE"; fi' EXIT
 
 FPS="$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$IN")"
 [ -n "$FPS" ] || FPS=25/1
@@ -289,9 +302,9 @@ fi
 echo "[1/4] decoding $IN (fps=$FPS) ..."
 if [ "$RANGE_MODE" = "1" ]; then
   ffmpeg -v error -y -i "$IN" -vf "select='between(n\\,${SF}\\,${EF})'" -pix_fmt rgb24 -vsync 0 \
-    -f image2 -c:v ppm "$WORK/in/frame_%06d.ppm"
+    -f image2 -c:v ppm "$FRAME_CACHE/in/frame_%06d.ppm"
 else
-  ffmpeg -v error -y -i "$IN" -pix_fmt rgb24 -vsync 0 -f image2 -c:v ppm "$WORK/in/frame_%06d.ppm"
+  ffmpeg -v error -y -i "$IN" -pix_fmt rgb24 -vsync 0 -f image2 -c:v ppm "$FRAME_CACHE/in/frame_%06d.ppm"
 fi
 
 echo "[2/4] GPU super-resolution x$SCALE (quality=$QUALITY antiflicker=$ANTIFLICKER sharpen=$EFF_SHARPEN temporal=$EFF_TEMPORAL window=$EFF_WINDOW model=$EFF_MODEL tile=$TILE${ROI:+ roi=$ROI}) ..."
@@ -302,7 +315,10 @@ fi
 if [ -n "$CONFIG" ]; then
   GPU_ARGS+=(--config "$CONFIG")
 fi
-"$BIN" upscale --in-dir "$WORK/in" --out-dir "$WORK/out" "${GPU_ARGS[@]}"
+if [ "$RESUME" = 1 ]; then
+  GPU_ARGS+=(--resume)
+fi
+"$BIN" upscale --in-dir "$FRAME_CACHE/in" --out-dir "$FRAME_CACHE/out" "${GPU_ARGS[@]}"
 
 echo "[3/4] encoding $OUT (audio=$AUDIO) ..."
 AUDIO_MAP=()
@@ -323,12 +339,12 @@ if [ "$RANGE_MODE" = "1" ] && [ "$AUDIO" != "none" ]; then
   AUDIO_IN_ARGS=(-ss "$A_SS" -t "$A_DUR")
 fi
 if [ "$HDR_MODE" != "sdr" ]; then
-  ffmpeg -v error -y -framerate "$FPS" -i "$WORK/out/frame_%06d.ppm" \
+  ffmpeg -v error -y -framerate "$FPS" -i "$FRAME_CACHE/out/frame_%06d.ppm" \
     "${AUDIO_IN_ARGS[@]}" -i "$IN" \
     -map 0:v:0 "${AUDIO_MAP[@]}" -vf "setsar=${SAR}" \
     "${V_CODEC_ARGS[@]}" -c:a copy "$OUT"
 else
-  ffmpeg -v error -y -framerate "$FPS" -i "$WORK/out/frame_%06d.ppm" \
+  ffmpeg -v error -y -framerate "$FPS" -i "$FRAME_CACHE/out/frame_%06d.ppm" \
     "${AUDIO_IN_ARGS[@]}" -i "$IN" \
     -map 0:v:0 "${AUDIO_MAP[@]}" -vf "setsar=${SAR}" \
     -c:v libx264 -crf 18 -pix_fmt yuv420p -c:a copy "$OUT"

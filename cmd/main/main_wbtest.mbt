@@ -251,3 +251,45 @@ test "resolve config rejects unknown anti-flicker value" {
   }
   inspect(failed_cfg, content="true")
 }
+
+///|
+test "has_flag detects valueless flags" {
+  inspect(has_flag(["moonvsr", "upscale", "--resume"], "--resume"), content="true")
+  inspect(
+    has_flag(["moonvsr", "upscale", "--quiet", "on"], "--resume"),
+    content="false",
+  )
+  inspect(has_flag(["moonvsr", "upscale"], "--resume"), content="false")
+}
+
+///|
+test "ppm_plausible accepts intact output, rejects truncated/corrupt/size-mismatch" {
+  let img = @core.Image::blank(4, 2)
+  let data = Bytes::from_array(@core.encode_ppm(img)[:])
+  inspect(ppm_plausible(data, 4, 2), content="true")
+  inspect(ppm_plausible(data, 8, 4), content="false")
+  inspect(ppm_plausible(Bytes::from_array(@core.encode_ppm(img)[:10]), 4, 2), content="false")
+  inspect(ppm_plausible(ascii_bytes("bogus"), 4, 2), content="false")
+  inspect(ppm_plausible(ascii_bytes(""), 4, 2), content="false")
+}
+
+///|
+test "resume_plan skips intact frames only" {
+  let dir = "/tmp/vsr_moonvsr_resume_plan"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let img = @core.Image::blank(4, 2)
+  let intact = Bytes::from_array(@core.encode_ppm(img)[:])
+  @fs.write_bytes_to_file(dir + "/frame_000000.ppm", intact)
+  @fs.write_bytes_to_file(dir + "/frame_000001.ppm", intact)
+  @fs.write_bytes_to_file(dir + "/frame_000002.ppm", Bytes::from_array(@core.encode_ppm(img)[:10]))
+  let plan = resume_plan(dir, ["frame_000000.ppm", "frame_000001.ppm", "frame_000002.ppm", "frame_000003.ppm"], 4, 2)
+  inspect(plan[0], content="true")
+  inspect(plan[1], content="true")
+  inspect(plan[2], content="false")
+  inspect(plan[3], content="false")
+}

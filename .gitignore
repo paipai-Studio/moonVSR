@@ -24,6 +24,9 @@ _build/
 # demo output
 release_demo_*.mp4
 
+# FR-17 checkpoint-resume frame cache (bound to a video output file)
+*.frames_cache/
+
 # local tool data
 .codeartsdoer/
 .security/

@@ -85,6 +85,9 @@ main.exe quality    # 打印三档参数模板与说明
 main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --anti-flicker off
 tools/stability_demo.sh    # 生成 off/on 并排对比样例 + 帧间闪烁度量
 
+# 断点续跑（FR-17）：中断后从上次进度继续，续跑输出与一次跑完逐像素一致
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --temporal 0.4 --window 5 --resume
+
 # 指定后端 / 基准测试
 main.exe upscale ... --engine webgpu
 main.exe bench --width 1280 --height 720 --scale 2 --iters 100 --engine cuda
@@ -166,7 +169,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 56 个：core 21 + webgpu 6 + cuda 12 + main 17
+moon test --target native      # 单元测试 59 个：core 21 + webgpu 6 + cuda 12 + main 20
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
@@ -181,6 +184,7 @@ tools/tile_matrix.sh              # FR-13 大分辨率 tile 推理不崩溃、�
 tools/roi_matrix.sh               # FR-14 ROI 区域超分（ROI 外保持原始内容）
 tools/quality_matrix.sh           # FR-15 画质档位 speed/balanced/quality 模板与覆盖优先级
 tools/stability_matrix.sh         # FR-16 时域稳定性开关 anti-flicker 与主观对比样例
+tools/resume_matrix.sh            # FR-17 断点续跑（跳过完好帧/重放历史/输出一致）
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -592,6 +596,37 @@ tools/stability_demo.sh     # 三份对比样例 + 度量（mp4 输出到项目�
 | S13 | 主观样例对比：三样例生成 + 闪烁度量 on MAD 33.7 < off MAD 43.8（-23%） | PASS |
 
 实测 **FR-16：13/13 通过**（CUDA 后端真机执行）。单元测试覆盖：off 归零 preset/config temporal、显式 --temporal 优先于 off、on 与默认一致、摘要行与 config-out 往返、非法值拒绝（CLI 与 config 双路径）。
+
+### 断点续跑（FR-17）
+
+`--resume`（无值开关，适用于 `--in-dir` / `--in-raw` 帧序列路径）让中断的任务从上次进度继续：完整的输出帧（P6 头 + 尺寸匹配 + 数据长度完整）被跳过，截断/损坏/尺寸不符的残留文件被检测并重新渲染。默认（无 `--resume`）行为不变：全部重写覆盖。
+
+**续跑正确性**：时序融合开启时，续跑会把已完成帧逐帧重放（丢弃输出）重建因果历史——续跑输出与一次跑完**逐像素一致**（验收 RS02/RS03/RS09 断言 maxdiff=0）；重放成本与已完成帧数成正比（GPU 时间），但跳过全部输出编码与落盘。时序关闭（temporal=0，如 speed 档）时纯跳过，续跑收益最大。摘要行如实显示恢复进度（`resume  : 3/6 frames already done, continuing from frame 4`、`summary : ... | 3 skipped`）。
+
+视频管线 `ffmpeg_vsr.sh --resume` 同样支持：超分帧缓存绑定输出文件（`<out>.frames_cache/`）跨运行保留——中断后续跑跳过已完成帧，完成后重复运行秒级跳过（`all 60 frames already done, nothing to do`）。缓存按输出文件隔离，`--resume` 假定同一输入。
+
+```bash
+# 断点续跑（FR-17）
+main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --temporal 0.4 --window 5 --resume
+tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --resume   # 中断后重跑同一命令即续
+```
+
+验收脚本 `tools/resume_matrix.sh`（CUDA A16 真机）实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| RS01 | usage 列出 --resume 开关与语义 | PASS |
+| RS02 | 尾部中断续跑 == 一次跑完（时序 0.4/窗口 5，maxdiff=0） | PASS |
+| RS03 | 链式中断（删最后一帧 ×3 次 resume）== 一次跑完（maxdiff=0） | PASS |
+| RS04 | 截断残帧被检测并重写（maxdiff=0） | PASS |
+| RS05 | 默认无 --resume 覆盖垃圾帧，行为不变（maxdiff=0） | PASS |
+| RS06 | 摘要行 resume 进度 + skipped 计数 | PASS |
+| RS07 | 全部完成后再次 --resume：nothing to do，输出不变 | PASS |
+| RS08 | 全新目录 --resume == 无 resume 直接跑 | PASS |
+| RS09 | raw 路径 --limit 3 中断 → 全量 --resume（maxdiff=0） | PASS |
+| RS10 | 视频端到端 --resume：二次运行全跳过 + verify PASS | PASS |
+
+实测 **FR-17：10/10 通过**（CUDA 后端真机执行）。单元测试覆盖：PPM 完整性验证（完整/截断/尺寸不符/垃圾）、resume 计划（完好跳过/残缺重写/缺失重写）、无值开关解析。
 
 FR-11 单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
 
