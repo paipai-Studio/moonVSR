@@ -1,0 +1,58 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonvsr/src/infer"
+
+import {
+  "moonbitlang/core/ref",
+  "moonvsr/src/core",
+}
+
+// Values
+pub const SAMPLE_FORMAT : String = "moonvsr-sample-model/1"
+
+pub const SAMPLE_INPUT_NAME : String = "frame"
+
+pub fn image_to_tensor(@core.Image) -> Tensor
+
+pub fn infer_frame(&InferenceAdapter, ModelHandle, @core.Image, String) -> @core.Image raise
+
+pub fn tensor_to_image(Tensor) -> @core.Image raise
+
+// Errors
+
+// Types and methods
+pub struct ModelHandle {
+  backend : String
+  name : String
+  token : Int32
+}
+
+pub struct SampleAdapter {
+  released : @ref.Ref[Bool]
+  slots : @ref.Ref[Array[SampleModel?]]
+}
+pub fn SampleAdapter::create() -> Self
+pub impl InferenceAdapter for SampleAdapter
+
+type SampleModel
+
+pub struct Tensor {
+  dims : Array[Int32]
+  data : Array[Double]
+}
+pub fn Tensor::elements(Self) -> Int32
+pub fn Tensor::hwc(Self) -> (Int32, Int32, Int32) raise
+pub fn Tensor::index(Self, Array[Int32]) -> Int32 raise
+pub fn Tensor::make(Array[Int32], Array[Double]) -> Self raise
+pub fn Tensor::shape(Self) -> String
+
+// Type aliases
+
+// Traits
+pub trait InferenceAdapter {
+  fn load_model(Self, String) -> ModelHandle raise
+  fn set_input(Self, ModelHandle, String, Tensor) -> Unit raise
+  fn run(Self, ModelHandle) -> Array[Tensor] raise
+  fn release_model(Self, ModelHandle) -> Unit raise
+  fn describe(Self) -> String
+  fn release(Self) -> Unit raise
+}

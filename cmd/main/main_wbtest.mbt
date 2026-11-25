@@ -293,3 +293,115 @@ test "resume_plan skips intact frames only" {
   inspect(plan[2], content="false")
   inspect(plan[3], content="false")
 }
+
+///|
+fn infer_test_ppm(w : Int32, h : Int32) -> Bytes {
+  let img = @core.Image::blank(w, h)
+  for y in 0..<h {
+    for x in 0..<w {
+      img.set_rgb(x, y, x * 40, y * 60, 128)
+    }
+  }
+  Bytes::from_array(@core.encode_ppm(img)[:])
+}
+
+///|
+fn infer_identity_json(scale : Int32) -> Bytes {
+  ascii_bytes(
+    "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"identity\",\"scale\":\{scale},\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":0}",
+  )
+}
+
+///|
+test "run infer end-to-end writes expected output ppm (FR-20)" {
+  let dir = "/tmp/vsr_moonvsr_infer_e2e"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let inp = dir + "/in.ppm"
+  let outp = dir + "/out.ppm"
+  let modelp = dir + "/model.json"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(6, 4))
+  @fs.write_bytes_to_file(modelp, infer_identity_json(2))
+  run_infer(["moonvsr", "infer", "--in", inp, "--out", outp, "--model", modelp])
+  let payload = match read_output_bytes(outp) {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  inspect(ppm_plausible(payload, 12, 8), content="true")
+}
+
+///|
+test "run infer honors model scale 4 (FR-20)" {
+  let dir = "/tmp/vsr_moonvsr_infer_e2e"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let inp = dir + "/in4.ppm"
+  let outp = dir + "/out4.ppm"
+  let modelp = dir + "/model4.json"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(5, 3))
+  @fs.write_bytes_to_file(modelp, infer_identity_json(4))
+  run_infer(["moonvsr", "infer", "--in", inp, "--out", outp, "--model", modelp, "--scale", "4"])
+  let payload = match read_output_bytes(outp) {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  inspect(ppm_plausible(payload, 20, 12), content="true")
+}
+
+///|
+test "run infer rejects scale mismatch (FR-20)" {
+  let dir = "/tmp/vsr_moonvsr_infer_e2e"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let inp = dir + "/in_m.ppm"
+  let modelp = dir + "/model2.json"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(4, 4))
+  @fs.write_bytes_to_file(modelp, infer_identity_json(2))
+  let failed = try {
+    ignore(
+      run_infer([
+        "moonvsr", "infer", "--in", inp, "--out", dir + "/never.ppm",
+        "--model", modelp, "--scale", "3",
+      ]),
+    )
+    false
+  } catch {
+    _ => true
+  }
+  inspect(failed, content="true")
+}
+
+///|
+test "run infer rejects missing model and bad json (FR-20)" {
+  let dir = "/tmp/vsr_moonvsr_infer_e2e"
+  let inp = dir + "/in_b.ppm"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(4, 4))
+  let missing = try {
+    ignore(run_infer(["moonvsr", "infer", "--in", inp, "--out", dir + "/n.ppm", "--model", dir + "/nope.json"]))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(missing, content="true")
+  let badp = dir + "/bad.json"
+  @fs.write_bytes_to_file(badp, ascii_bytes("{not json"))
+  let bad = try {
+    ignore(run_infer(["moonvsr", "infer", "--in", inp, "--out", dir + "/n.ppm", "--model", badp]))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(bad, content="true")
+}

@@ -38,8 +38,14 @@ src/gpu/        WebGPU 后端
   shaders.mbt   三个 WGSL 着色器
   context.mbt   Instance / Adapter / Device
   upscaler.mbt  pipeline、bind group、回读
-cmd/main/       命令行入口（--engine auto|cuda|webgpu）
-tools/          demo、视频管线、运行监控脚本
+src/infer/      统一推理适配接口（FR-20）
+  adapter.mbt       InferenceAdapter trait（加载/张量输入/推理/释放）
+  tensor.mbt        通用张量（[1,H,W,C] 帧布局）
+  sample_model.mbt  示例 CPU 模型（JSON 权重，双线性 + 3x3 卷积）
+  bridge.mbt        Image ↔ Tensor 桥接与单帧端到端驱动
+cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 走统一适配接口）
+tools/          demo、视频管线、运行监控、各 FR 验收矩阵脚本
+fixtures/       测试样本（fixtures/models/ 为 FR-20 示例模型文件）
 ```
 
 ## 构建
@@ -169,7 +175,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 59 个：core 21 + webgpu 6 + cuda 12 + main 20
+moon test --target native      # 单元测试 77 个：core 21 + webgpu 6 + cuda 12 + main 24 + infer 14
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
@@ -185,6 +191,7 @@ tools/roi_matrix.sh               # FR-14 ROI 区域超分（ROI 外保持原始
 tools/quality_matrix.sh           # FR-15 画质档位 speed/balanced/quality 模板与覆盖优先级
 tools/stability_matrix.sh         # FR-16 时域稳定性开关 anti-flicker 与主观对比样例
 tools/resume_matrix.sh            # FR-17 断点续跑（跳过完好帧/重放历史/输出一致）
+tools/infer_matrix.sh             # FR-20 统一推理适配接口接入示例模型端到端
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -631,6 +638,64 @@ tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --resume   # 中断后重跑同一命令
 FR-11 单元测试覆盖：window 校验（合法/非法值）、无历史恒等、单/多帧权重（最新最重）、邻域钳制、CUDA 序列首帧与 window=1 逐像素一致（maxdiff=0）、多帧历史累积生效、CUDA 窗口融合与 CPU 参考（`temporal_blend_window`）数值一致（maxdiff ≤ 4）。
 
 覆盖 PPM 往返、Lanczos 尺寸/常量色保持、单位缩放、时序钳制、PSNR，以及 CUDA/WebGPU 与 CPU 参考的数值一致性和 1×–4× 缩放。
+
+### 统一推理适配接口（FR-20）
+
+`src/infer` 定义与后端解耦的统一推理适配接口：任何推理引擎（CUDA / WebGPU / CPU 示例模型 / 未来 ONNX 运行时）都通过同一个 trait 接入流水线，调用方不触碰后端专属 API。接口覆盖完整生命周期四要素：
+
+| 接口方法 | 语义 |
+| --- | --- |
+| `load_model(path)` | 模型加载：解析 + 校验模型文件，返回 `ModelHandle` |
+| `set_input(handle, name, tensor)` | 张量输入：按名字绑定 `[1,H,W,C]` 输入张量 |
+| `run(handle)` | 推理：执行模型，返回输出张量数组 |
+| `release_model(handle)` / `release()` | 释放：句柄失效 / 整个适配器销毁，之后任何调用明确报错 |
+
+`Tensor` 是流水线与后端之间的通用数据载体（row-major，帧张量布局 `[1,height,width,channels]`，值域 0..255）；`src/infer/bridge.mbt` 提供 `@core.Image ↔ Tensor` 桥接与单帧端到端驱动 `infer_frame`（生命周期由 trait 对象驱动，后端代码封死在各自 adapter 内）。
+
+**示例模型**：`SampleAdapter`（`sample-cpu` 后端）实现该 trait，算法为「双线性上采样 scale 倍 + 固定 3×3 卷积 + mix 混合」。权重来自 JSON 模型文件（格式 `moonvsr-sample-model/1`），仓库自带 `fixtures/models/sample_unsharp_v1.json`（x2 unsharp，核归一化，平坦区保持、边缘增强）：
+
+```json
+{
+  "format": "moonvsr-sample-model/1",
+  "name": "sample_unsharp_v1",
+  "scale": 2,
+  "kernel": [[0.0, -0.25, 0.0], [-0.25, 2.0, -0.25], [0.0, -0.25, 0.0]],
+  "mix": 0.4
+}
+```
+
+CLI `infer` 命令驱动示例模型端到端（打印四阶段日志，`--scale` 可选、与模型输出尺寸不符即拒绝）：
+
+```bash
+# 统一推理适配接口（FR-20）：示例模型端到端
+main.exe infer --in in.ppm --out out.ppm --model fixtures/models/sample_unsharp_v1.json
+main.exe infer --in in.ppm --out out.ppm --model model.json --scale 2
+```
+
+```
+input   : in.ppm (16x12)
+adapter : sample-cpu / bilinear + 3x3 conv sample model host (FR-20)
+model   : sample_unsharp_v1 from fixtures/models/sample_unsharp_v1.json
+infer   : set_input(frame [1,12,16,3]) -> run -> [1,24,32,3] in 1 ms
+output  : out.ppm (32x24)
+```
+
+验收脚本 `tools/infer_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| I01 | identity 模型 x2 → 32x24（尺寸翻倍） | PASS |
+| I02 | 仓库 unsharp 模型 x2 → 32x24 | PASS |
+| I03 | identity x4 + `--scale 4` → 64x48 | PASS |
+| I04 | 一维 9 值 kernel 模型（扁平写法兼容） | PASS |
+| I05 | identity 模型平坦帧逐像素保持（byte-exact） | PASS |
+| I06 | 负向：`--scale 3` 与模型 x2 不符 → 明确拒绝 | PASS |
+| I07 | 负向：模型文件缺失 → 明确拒绝 | PASS |
+| I08 | 负向：非法 JSON → 明确拒绝 | PASS |
+| I09 | 负向：scale=9 越界 → 明确拒绝 | PASS |
+| I10 | 负向：不支持模型格式 → 明确拒绝 | PASS |
+
+实测 **FR-20：10/10 通过**（CUDA 环境真机执行）。单元测试覆盖：Tensor 构造/索引/布局校验、模型 JSON 解析（合法/缺字段/越界 scale/坏 kernel/越界 mix/整数性）、trait 对象多态驱动、双线性参考值断言、恒等核平坦保持、释放语义（双释放 / 释放后调用 / 跨适配器句柄）、Image↔Tensor 往返零误差，以及 CLI 端到端（x2/x4 输出尺寸 + scale 不匹配拒绝）。
 
 ## 环境说明与限制
 

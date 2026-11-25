@@ -12,9 +12,11 @@ pub struct PipelineConfig {
   scale : Int32
   sharpen : Double
   temporal : Double
+  antiflicker : String
   window : Int32
   tile : Int32
   roi : (Int32, Int32, Int32, Int32)?
+  quality : String
 }
 
 type Processor

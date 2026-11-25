@@ -1,0 +1,333 @@
+///|
+fn identity_model_json(scale : Int32, mix : Double) -> String {
+  "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"identity\",\"scale\":\{scale},\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":\{mix}}"
+}
+
+///|
+fn flat_frame(w : Int32, h : Int32, v : Int32) -> @core.Image {
+  let img = @core.Image::blank(w, h)
+  for y in 0..<h {
+    for x in 0..<w {
+      img.set_rgb(x, y, v, v, v)
+    }
+  }
+  img
+}
+
+///|
+fn json_bytes(text : String) -> Bytes {
+  let arr : Array[Byte] = []
+  for i in 0..<text.length() {
+    arr.push((text.unsafe_get(i).to_int() & 0xFF).to_byte())
+  }
+  Bytes::from_array(arr)
+}
+
+///|
+test "tensor make validates dims and data size" {
+  let ok = try! Tensor::make([1, 2, 2, 3], Array::make(12, 0.0))
+  inspect(ok.elements(), content="12")
+  inspect(ok.shape(), content="[1,2,2,3]")
+  let bad_size = try {
+    ignore(Tensor::make([1, 2, 2, 3], Array::make(11, 0.0)))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(bad_size, content="true")
+  let bad_dim = try {
+    ignore(Tensor::make([1, 0, 2], Array::make(0, 0.0)))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(bad_dim, content="true")
+  let empty_dims = try {
+    ignore(Tensor::make([], []))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(empty_dims, content="true")
+}
+
+///|
+test "tensor index is row-major" {
+  let t = try! Tensor::make([2, 3], [0.0, 1.0, 2.0, 10.0, 11.0, 12.0])
+  inspect(try! t.index([0, 0]), content="0")
+  inspect(try! t.index([0, 2]), content="2")
+  inspect(try! t.index([1, 0]), content="3")
+  inspect(try! t.index([1, 2]), content="5")
+  let bad = try {
+    ignore(t.index([0, 3]))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(bad, content="true")
+  let rank = try {
+    ignore(t.index([0]))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(rank, content="true")
+}
+
+///|
+test "tensor hwc validates frame layout" {
+  let good = try! Tensor::make([1, 4, 3, 3], Array::make(36, 0.0))
+  let (h, w, c) = try! good.hwc()
+  inspect(h, content="4")
+  inspect(w, content="3")
+  inspect(c, content="3")
+  let wrong_rank = try {
+    ignore(Tensor::make([4, 3, 3], Array::make(36, 0.0)).hwc())
+    false
+  } catch {
+    _ => true
+  }
+  inspect(wrong_rank, content="true")
+}
+
+///|
+test "parse sample model accepts identity kernel" {
+  let model = try! parse_sample_model(identity_model_json(2, 0.5))
+  inspect(model.name, content="identity")
+  inspect(model.scale, content="2")
+  inspect(model.mix, content="0.5")
+  inspect(model.kernel[1][1], content="1")
+  inspect(model.kernel[0][1], content="0")
+}
+
+///|
+test "parse sample model accepts flat 9-value kernel" {
+  let json = "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"f\",\"scale\":3,\"kernel\":[0,0,0,0,1,0,0,0,0],\"mix\":0}"
+  let model = try! parse_sample_model(json)
+  inspect(model.scale, content="3")
+  inspect(model.kernel[1][1], content="1")
+}
+
+///|
+test "parse sample model rejects malformed documents" {
+  let cases : Array[String] = [
+    "not json",
+    "[]",
+    "{\"name\":\"x\",\"scale\":2,\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":0}",
+    "{\"format\":\"other/1\",\"name\":\"x\",\"scale\":2,\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":0}",
+    "{\"format\":\"moonvsr-sample-model/1\",\"scale\":2,\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":0}",
+    "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"x\",\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":0}",
+    "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"x\",\"scale\":5,\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":0}",
+    "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"x\",\"scale\":2,\"kernel\":[[0,0,0],[0,1,0]],\"mix\":0}",
+    "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"x\",\"scale\":2,\"kernel\":\"bad\",\"mix\":0}",
+    "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"x\",\"scale\":2,\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":1.5}",
+    "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"x\",\"scale\":2.5,\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":0}",
+  ]
+  for json in cases {
+    let failed = try {
+      ignore(parse_sample_model(json))
+      false
+    } catch {
+      _ => true
+    }
+    inspect(failed, content="true")
+  }
+}
+
+///|
+test "sample adapter runs identity model unchanged on flat frames" {
+  let adapter : &InferenceAdapter = SampleAdapter::create()
+  let path = "/tmp/vsr_infer_identity.json"
+  @fs.write_bytes_to_file(
+    path,
+    json_bytes(identity_model_json(2, 0.5)),
+  )
+  let handle = try! adapter.load_model(path)
+  inspect(handle.backend, content="sample-cpu")
+  inspect(handle.name, content="identity")
+  let frame = flat_frame(4, 3, 120)
+  let out = try! infer_frame(adapter, handle, frame, SAMPLE_INPUT_NAME)
+  inspect(out.width, content="8")
+  inspect(out.height, content="6")
+  let diff = try! @core.max_abs_diff(out, flat_frame(8, 6, 120))
+  inspect(diff, content="0")
+  adapter.release_model(handle)
+  adapter.release()
+}
+
+///|
+test "sample adapter bilinear matches manual reference" {
+  let adapter : &InferenceAdapter = SampleAdapter::create()
+  let path = "/tmp/vsr_infer_bilinear.json"
+  @fs.write_bytes_to_file(path, json_bytes(identity_model_json(2, 0.0)))
+  let handle = try! adapter.load_model(path)
+  let img = @core.Image::blank(2, 2)
+  img.set_rgb(0, 0, 0, 0, 0)
+  img.set_rgb(1, 0, 100, 100, 100)
+  img.set_rgb(0, 1, 200, 200, 200)
+  img.set_rgb(1, 1, 255, 255, 255)
+  let out = try! infer_frame(adapter, handle, img, SAMPLE_INPUT_NAME)
+  // Corner (0,0) samples the clamped top-left pixel; center pixels blend
+  // the four sources at 0.5 weights.
+  let (r00, _, _) = out.sample_clamped(0, 0)
+  inspect(r00 > -0.001 && r00 < 0.001, content="true")
+  let (r11, _, _) = out.sample_clamped(1, 1)
+  inspect(r11 > 70.0 && r11 < 90.0, content="true")
+  let (r23, _, _) = out.sample_clamped(2, 3)
+  inspect(r23 > 230.0 && r23 < 250.0, content="true")
+  adapter.release_model(handle)
+  adapter.release()
+}
+
+///|
+test "sample adapter unsharp kernel keeps flat frames stable" {
+  let json = "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"unsharp\",\"scale\":2,\"kernel\":[[0,-0.25,0],[-0.25,2,-0.25],[0,-0.25,0]],\"mix\":0.4}"
+  let adapter : &InferenceAdapter = SampleAdapter::create()
+  let path = "/tmp/vsr_infer_unsharp.json"
+  @fs.write_bytes_to_file(path, json_bytes(json))
+  let handle = try! adapter.load_model(path)
+  let frame = flat_frame(4, 3, 90)
+  let out = try! infer_frame(adapter, handle, frame, SAMPLE_INPUT_NAME)
+  let diff = try! @core.max_abs_diff(out, flat_frame(8, 6, 90))
+  inspect(diff, content="0")
+  adapter.release_model(handle)
+  adapter.release()
+}
+
+///|
+test "sample adapter validates input name and binding order" {
+  let adapter : &InferenceAdapter = SampleAdapter::create()
+  let path = "/tmp/vsr_infer_order.json"
+  @fs.write_bytes_to_file(
+    path,
+    json_bytes(identity_model_json(2, 0.5)),
+  )
+  let handle = try! adapter.load_model(path)
+  let bad_name = try {
+    ignore(adapter.set_input(handle, "noise", try! Tensor::make([1, 1, 1, 3], [1.0, 1.0, 1.0])))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(bad_name, content="true")
+  let no_input = try {
+    ignore(adapter.run(handle))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(no_input, content="true")
+  let bad_channels = try {
+    ignore(
+      adapter.set_input(
+        handle,
+        SAMPLE_INPUT_NAME,
+        try! Tensor::make([1, 2, 2, 4], Array::make(16, 0.0)),
+      ),
+    )
+    false
+  } catch {
+    _ => true
+  }
+  inspect(bad_channels, content="true")
+  adapter.release()
+}
+
+///|
+test "sample adapter release semantics" {
+  let adapter : &InferenceAdapter = SampleAdapter::create()
+  let path = "/tmp/vsr_infer_release.json"
+  @fs.write_bytes_to_file(
+    path,
+    json_bytes(identity_model_json(2, 0.5)),
+  )
+  let handle = try! adapter.load_model(path)
+  try! adapter.release_model(handle)
+  let double_free = try {
+    ignore(adapter.release_model(handle))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(double_free, content="true")
+  let run_after_model_free = try {
+    ignore(adapter.run(handle))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(run_after_model_free, content="true")
+  try! adapter.release()
+  let load_after_release = try {
+    ignore(adapter.load_model(path))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(load_after_release, content="true")
+  let release_twice = try {
+    ignore(adapter.release())
+    false
+  } catch {
+    _ => true
+  }
+  inspect(release_twice, content="true")
+}
+
+///|
+test "sample adapter rejects cross-adapter handles and missing files" {
+  let adapter : &InferenceAdapter = SampleAdapter::create()
+  let ghost : ModelHandle = { backend: "cuda", name: "x", token: 0 }
+  let cross = try {
+    ignore(adapter.set_input(ghost, SAMPLE_INPUT_NAME, try! Tensor::make([1, 1, 1, 3], [0.0, 0.0, 0.0])))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(cross, content="true")
+  let missing = try {
+    ignore(adapter.load_model("/tmp/vsr_infer_does_not_exist.json"))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(missing, content="true")
+  adapter.release()
+}
+
+///|
+test "unified interface drives sample adapter through trait object" {
+  let adapter : &InferenceAdapter = SampleAdapter::create()
+  let path = "/tmp/vsr_infer_trait.json"
+  @fs.write_bytes_to_file(path, json_bytes(identity_model_json(2, 0.25)))
+  let handle = try! adapter.load_model(path)
+  let out = try! infer_frame(adapter, handle, flat_frame(3, 2, 64), SAMPLE_INPUT_NAME)
+  inspect(out.width, content="6")
+  inspect(out.height, content="4")
+  let diff = try! @core.max_abs_diff(out, flat_frame(6, 4, 64))
+  inspect(diff, content="0")
+  try! adapter.release_model(handle)
+  try! adapter.release()
+}
+
+///|
+test "image tensor bridge roundtrip preserves rgb" {
+  let img = @core.Image::blank(3, 2)
+  for y in 0..<2 {
+    for x in 0..<3 {
+      img.set_rgb(x, y, x * 40, y * 90, (x * y * 30) % 256)
+    }
+  }
+  let t = image_to_tensor(img)
+  inspect(t.shape(), content="[1,2,3,3]")
+  let back = try! tensor_to_image(t)
+  let diff = try! @core.max_abs_diff(img, back)
+  inspect(diff, content="0")
+  let bad_channels = try {
+    ignore(tensor_to_image(try! Tensor::make([1, 2, 2, 2], Array::make(8, 0.0))))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(bad_channels, content="true")
+}

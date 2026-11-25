@@ -1,0 +1,8 @@
+{
+  "format": "moonvsr-sample-model/1",
+  "name": "sample_unsharp_v1",
+  "scale": 2,
+  "kernel": [[0.0, -0.25, 0.0], [-0.25, 2.0, -0.25], [0.0, -0.25, 0.0]],
+  "mix": 0.4,
+  "notes": "FR-20 sample model: bilinear upsample x2, then a fixed 3x3 unsharp convolution (kernel sums to 1) blended at mix=0.4; flat areas are preserved, edges get sharpened."
+}

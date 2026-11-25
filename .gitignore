@@ -37,3 +37,6 @@ cuda/build/
 # Python caches
 __pycache__/
 *.pyc
+
+# moon fetch local dependency sources (env bootstrap, not project content)
+.repos/

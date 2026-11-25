@@ -1,0 +1,6 @@
+import {
+  "moonvsr/src/core",
+  "moonbitlang/x/fs",
+  "moonbitlang/core/json",
+  "moonbitlang/core/encoding/utf8",
+}

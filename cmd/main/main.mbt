@@ -15,6 +15,10 @@ fn usage() -> String {
     #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
     #|  bench [--width 320] [--height 180] [--scale 2] [--iters 10]
     #|  quality                                 print the FR-15 quality preset table
+    #|  infer --in <in.ppm> --out <out.ppm> --model <model.json> [--scale N]
+    #|                                          run the FR-20 unified inference adapter
+    #|                                          interface (load -> set_input -> run ->
+    #|                                          release) with the sample CPU model
     #|
     #|quality presets (FR-15), applies to every upscale/bench command:
     #|  --quality speed|balanced|quality
@@ -1106,6 +1110,63 @@ fn run_bench(args : Array[String]) -> Unit raise {
 }
 
 ///|
+/// FR-20: run one frame through the unified inference adapter interface
+/// (load_model -> set_input -> run -> release_model -> release) with the
+/// sample CPU model. The model JSON (see fixtures/models/) carries scale,
+/// 3x3 kernel and blend weight; --scale, when given, is checked against
+/// the actual model output size after inference.
+fn run_infer(args : Array[String]) -> Unit raise {
+  let input = required_flag(args, "--in")
+  let output = required_flag(args, "--out")
+  let model_path = required_flag(args, "--model")
+  let scale_flag = int_flag(args, "--scale", 0)
+  let image = @core.parse_ppm(@fs.read_file(input))
+  let adapter : &@infer.InferenceAdapter = @infer.SampleAdapter::create()
+  println("input   : \{input} (\{image.width}x\{image.height})")
+  println("adapter : " + adapter.describe())
+  let handle = adapter.load_model(model_path)
+  println("model   : \{handle.name} from \{model_path}")
+  let started = @env.now()
+  let result = @infer.infer_frame(
+    adapter,
+    handle,
+    image,
+    @infer.SAMPLE_INPUT_NAME,
+  )
+  let elapsed = @env.now() - started
+  if scale_flag > 0 && result.width != image.width * scale_flag {
+    let mismatch = "--scale \{scale_flag} does not match the model output (\{image.width}x\{image.height} -> \{result.width}x\{result.height})"
+    try {
+      adapter.release_model(handle)
+    } catch {
+      _ => ()
+    }
+    try {
+      adapter.release()
+    } catch {
+      _ => ()
+    }
+    raise Failure::Failure(mismatch)
+  }
+  println(
+    "infer   : set_input(\{@infer.SAMPLE_INPUT_NAME} [1,\{image.height},\{image.width},3]) -> run -> [1,\{result.height},\{result.width},3] in \{elapsed} ms",
+  )
+  let ppm = @core.encode_ppm(result)
+  @fs.write_bytes_to_file(output, Bytes::from_array(ppm[:]))
+  println(
+    "output  : " +
+    output +
+    " (" +
+    result.width.to_string() +
+    "x" +
+    result.height.to_string() +
+    ")",
+  )
+  adapter.release_model(handle)
+  adapter.release()
+}
+
+///|
 fn main {
   let args = @env.args()
   if args.length() < 2 {
@@ -1129,6 +1190,8 @@ fn main {
       }
     } else if command == "bench" {
       run_bench(args)
+    } else if command == "infer" {
+      run_infer(args)
     } else {
       println(usage())
     }
