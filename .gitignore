@@ -29,3 +29,7 @@ release_demo_*.mp4
 
 # CUDA build artifacts (rebuild with cuda/build.sh)
 cuda/build/
+
+# Python caches
+__pycache__/
+*.pyc

@@ -154,6 +154,7 @@ tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自�
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
 tools/raw_matrix.sh               # FR-03 原始帧序列输入（YUV/RGB）
+tools/audio_matrix.sh             # FR-04 音轨透传/选择/音画同步
 ```
 
 `tools/test_cases.sh` 用例一览：
@@ -192,6 +193,32 @@ tools/container_matrix.sh --seconds 3  # 调试用短样本
 | WebM | VP9 / Opus | 300 | ok | PASS |
 
 实测 **FR-01：5/5 通过**。样本可随时删除后由脚本重新生成。
+
+### 音轨透传与选择（FR-04）
+
+`tools/ffmpeg_vsr.sh` 的音频始终 `-c:a copy`（透传不重编码），支持选择与顺序控制：
+
+```bash
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2                # 透传全部音轨（默认）
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --audio 1      # 只保留第 2 条
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --audio 0,2    # 保留第 1、3 条
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --audio none   # 移除音轨
+tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --audio 2,0    # 顺序可控
+```
+
+输出校验会按选择核对：音轨数量、逐轨 `codec/sample_rate/channels/packets` 与源对应轨一致（证明真透传）、`language/title` 保留、每条音轨的 `start_time/duration` 与输出视频对齐（容差 `max(50ms, 1.5 帧)`）。
+
+`tools/audio_matrix.sh`（10 秒 3 音轨样本，保存于 `fixtures/audio/`）实测：
+
+| 用例 | 选择 | 输出音轨 | 语言顺序 | 同步 |
+| --- | --- | --- | --- | --- |
+| A01 | all | 3 | eng,chi,jpn | ok |
+| A02 | 1 | 1 | chi | ok |
+| A03 | 0,2 | 2 | eng,jpn | ok |
+| A04 | none | 0 | - | ok |
+| A05 | 2,0 | 2 | jpn,eng | ok |
+
+实测 **FR-04：6/6**（5 个正向 + 1 个负向：越界索引被拒绝）。
 
 ### 原始帧序列输入（FR-03）
 

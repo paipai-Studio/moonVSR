@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 超分输出视频一致性校验：确认输出与源视频的「基本要素」一致。
 #
-#   tools/verify_video.sh <source> <output> [scale]
+#   tools/verify_video.sh <source> <output> [scale] [audio=all|none|0,1]
 #
 # 校验项：
 #   1. 帧数一致（丢帧/重复帧）
@@ -24,6 +24,7 @@ fi
 SRC="$1"
 OUT="$2"
 SCALE_ARG="${3:-}"
+AUDIO_SEL="${4:-all}"
 
 for f in "$SRC" "$OUT"; do
   [ -f "$f" ] || { echo "file not found: $f" >&2; exit 2; }
@@ -105,11 +106,10 @@ done
 
 AUD_SRC_N=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$SRC" 2>/dev/null | wc -l | tr -d ' ')
 AUD_OUT_N=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$OUT" 2>/dev/null | wc -l | tr -d ' ')
-AUD_SRC_D="$(ffprobe -v error -select_streams a:0 -show_entries stream=duration -of default=nw=1:nk=1 "$SRC" 2>/dev/null | head -1)"
-AUD_OUT_D="$(ffprobe -v error -select_streams a:0 -show_entries stream=duration -of default=nw=1:nk=1 "$OUT" 2>/dev/null | head -1)"
-# Matroska/WebM 的音轨没有 stream duration，用容器时长近似比较
-case "$AUD_SRC_D" in ""|"N/A") AUD_SRC_D="$SRC_DUR" ;; esac
-case "$AUD_OUT_D" in ""|"N/A") AUD_OUT_D="$OUT_DUR" ;; esac
+audio_field() {
+  ffprobe -v error -select_streams "a:$2" -show_entries "stream=$3" \
+    -of default=nw=1:nk=1 "$1" 2>/dev/null | head -1
+}
 
 # ---------------------------------------------------------------- 推断缩放
 SCALE="$SCALE_ARG"
@@ -199,17 +199,64 @@ else
   no "aspect ratio" "ratio ${OUT_RATIO} != 源 ${SRC_RATIO}"
 fi
 
-# 6. 音轨
-if [ "$AUD_SRC_N" != "$AUD_OUT_N" ]; then
-  no "audio tracks" "${AUD_OUT_N} != ${AUD_SRC_N}"
-elif [ "$AUD_SRC_N" -gt 0 ]; then
-  if is_num "$AUD_SRC_D" && is_num "$AUD_OUT_D" && cmp_float "$AUD_SRC_D" "$AUD_OUT_D" 1.0; then
-    ok "audio tracks" "${AUD_OUT_N} 条，时长 delta <= 1s"
-  else
-    wa "audio tracks" "${AUD_OUT_N} 条，时长不可比（源=${AUD_SRC_D:-N/A} 输出=${AUD_OUT_D:-N/A}）"
-  fi
+# 6. 音轨（数量按 --audio 选择、透传参数一致、与视频同步）
+case "$AUDIO_SEL" in
+  all|"")
+    EXPECT_N="$AUD_SRC_N"
+    SRC_IDX=()
+    _i=0
+    while [ "$_i" -lt "$AUD_SRC_N" ]; do SRC_IDX+=("$_i"); _i=$((_i + 1)); done
+    ;;
+  none)
+    EXPECT_N=0
+    SRC_IDX=()
+    ;;
+  *)
+    IFS=',' read -r -a SRC_IDX <<< "$AUDIO_SEL"
+    EXPECT_N=${#SRC_IDX[@]}
+    ;;
+esac
+
+if [ "$AUD_OUT_N" != "$EXPECT_N" ]; then
+  no "audio tracks" "输出 ${AUD_OUT_N} 条 != 期望 ${EXPECT_N} 条（selection=${AUDIO_SEL}）"
+elif [ "$EXPECT_N" -eq 0 ]; then
+  ok "audio tracks" "无音轨（selection=${AUDIO_SEL}）"
 else
-  ok "audio tracks" "无音轨（源与输出一致）"
+  mismatch=""
+  _k=0
+  for _si in "${SRC_IDX[@]}"; do
+    _sc="$(audio_field "$SRC" "$_si" codec_name)"
+    _oc="$(audio_field "$OUT" "$_k" codec_name)"
+    _ss="$(audio_field "$SRC" "$_si" sample_rate)"
+    _os="$(audio_field "$OUT" "$_k" sample_rate)"
+    _sh="$(audio_field "$SRC" "$_si" channels)"
+    _oh="$(audio_field "$OUT" "$_k" channels)"
+    if [ "$_sc" != "$_oc" ] || [ "$_ss" != "$_os" ] || [ "$_sh" != "$_oh" ]; then
+      mismatch="轨 ${_k} ${_oc}/${_os}/${_oh} != 源轨 ${_si} ${_sc}/${_ss}/${_sh}"
+      break
+    fi
+    _k=$((_k + 1))
+  done
+  if [ -n "$mismatch" ]; then
+    no "audio tracks" "$mismatch"
+  else
+    sync_bad=""
+    _k=0
+    while [ "$_k" -lt "$EXPECT_N" ]; do
+      _od="$(audio_field "$OUT" "$_k" duration)"
+      is_num "$_od" || _od="$OUT_DUR"
+      if ! cmp_float "$_od" "$OUT_DUR" "$TOL"; then
+        sync_bad="轨 ${_k} 时长 ${_od}s vs 视频 ${OUT_DUR}s"
+        break
+      fi
+      _k=$((_k + 1))
+    done
+    if [ -n "$sync_bad" ]; then
+      no "audio tracks" "$sync_bad（音画不同步，容差 ${TOL}s）"
+    else
+      ok "audio tracks" "${EXPECT_N} 条透传且与视频同步（容差 ${TOL}s）"
+    fi
+  fi
 fi
 
 # 7. 解码检查
