@@ -1005,6 +1005,45 @@ main.exe upscale --in-raw clip.rgb24 --raw-format rgb24 --width 640 --height 360
 
 实测 **FR-30：11/11 通过**（环境含 ffmpeg 6.x，libx264/libx265；ffmpeg 需 `apt install ffmpeg`）。单元测试覆盖：codec 解析（h264/h265/hevc 别名/非法拒绝）、视频扩展名检测、ffmpeg 编码往返产物可解码。
 
+### 编码参数配置：帧率、CRF/码率、像素格式（FR-31）
+
+视频输出的编码参数全面可配置（`src/codec` 的 `RateControl`/`VideoQuality`）：
+
+- **帧率**：`--fps`（1..240，默认 24），ffprobe `r_frame_rate` 与指定值一致；
+- **CRF**：`--crf 0..51`（0 = 准无损，51 = 最差；不指定用编码器默认 libx264 crf 23 / libx265 crf 28）；
+- **码率**：`--bitrate 4M|2500k|4000`（纯数字按 kbps 解析）；**CRF 与码率互斥**（ffmpeg 会静默偏好其一，这里明确报错二选一）；
+- **像素格式**：`--pix-fmt yuv420p|yuv422p|yuv444p`（默认 yuv420p 白名单校验，422/444 兼容性下降但支持 4:4:4 无色度采样）；
+- **参数生效实证**：ffprobe 元数据逐项对应（r_frame_rate/pix_fmt/bit_rate）；CRF 0/20/40 输出体积单调递减；解码往返质量随参数变化（crf 0 + yuv444p 误差 5.00/255 vs crf 40 + yuv420p 13.25/255，2.65 倍）；`output` 行记录完整质量参数（`(h264, 24 fps, 6 frames, crf 18 yuv444p)`）；
+- 帧目录模式（`--out-dir`）误用质量参数时明确报错引导视频模式。
+
+CLI 用法：
+
+```bash
+# 高质量 H.265：crf 18 + 4:4:4 采样
+main.exe upscale --in-dir frames/ --out out.mkv --codec h265 --crf 18 --pix-fmt yuv444p
+# 目标码率模式
+main.exe upscale --in-dir frames/ --out out.mp4 --bitrate 4M --fps 30
+```
+
+验收脚本 `tools/param_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| P01 | fps 生效：12/1 vs 24/1（ffprobe r_frame_rate） | PASS |
+| P02 | CRF 生效：crf 0/20/40 体积单调递减 | PASS |
+| P03 | 码率生效：bit_rate 字段存在且合理 | PASS |
+| P04 | 像素格式生效：yuv422p/yuv444p 对应 | PASS |
+| P05 | 质量参数改变解码像素：crf0+444 5.00/255 vs crf40+420 13.25/255 | PASS |
+| P06 | CRF/码率互斥明确拒绝 | PASS |
+| P07 | crf 范围拒绝（99） | PASS |
+| P08 | 码率格式拒绝（abc） | PASS |
+| P09 | 像素格式白名单拒绝（nv12） | PASS |
+| P10 | 帧模式误用质量参数明确拒绝 | PASS |
+| P11 | 默认回归：无参数 → yuv420p/8 帧（FR-30 行为不变） | PASS |
+| P12 | 输出行记录质量参数 | PASS |
+
+实测 **FR-31：12/12 通过**。单元测试覆盖：码率控制解析（crf/bitrate/默认/互斥/范围/格式校验）、像素格式白名单、编码往返（含 quality 参数的 start 签名）；encode_matrix 同步适配 output 行新格式（含 quality 描述）。
+
 ## 环境说明与限制
 
 - 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。（2026-11-26 更新：安装 ffmpeg 时顺带升级 mesa 后 llvmpipe Vulkan 可用，WebGPU 后端恢复可用，`probe` 现报告 `[available]`；backend_matrix 已改为动态探测两种环境形态。）

@@ -887,7 +887,14 @@ test "ffmpeg encode roundtrip produces a decodable file (FR-30)" {
       }
     }
     let out = "/tmp/vsr30_wbtest.mp4"
-    let e = @codec.FfmpegEncoder::start(out, @codec.Codec::parse("h264"), 24, 16, 12)
+    let e = @codec.FfmpegEncoder::start(
+      out,
+      @codec.Codec::parse("h264"),
+      24,
+      16,
+      12,
+      @codec.VideoQuality::default_quality(),
+    )
     e.write_frame(img)
     let frames = e.finish()
     inspect(frames, content="1")
@@ -899,4 +906,62 @@ test "ffmpeg encode roundtrip produces a decodable file (FR-30)" {
     // covers the full encode assertions on machines that have it
     inspect(true, content="true")
   }
+}
+
+///|
+test "rate control parsing: crf/bitrate/default and mutual exclusion (FR-31)" {
+  inspect(
+    @codec.RateControl::from_flags(Some("18"), None).describe(),
+    content="crf 18",
+  )
+  inspect(
+    @codec.RateControl::from_flags(None, Some("4M")).describe(),
+    content="bitrate 4M",
+  )
+  inspect(
+    @codec.RateControl::from_flags(None, Some("4000")).describe(),
+    content="bitrate 4000k",
+  )
+  inspect(
+    @codec.RateControl::from_flags(None, None).describe(),
+    content="encoder default quality",
+  )
+  let both = try {
+    ignore(@codec.RateControl::from_flags(Some("18"), Some("4M")))
+    false
+  } catch {
+    msg => "\{msg}".contains("mutually exclusive")
+  }
+  inspect(both, content="true")
+  let bad_crf = try {
+    ignore(@codec.RateControl::from_flags(Some("99"), None))
+    false
+  } catch {
+    msg => "\{msg}".contains("crf must be within 0..51")
+  }
+  inspect(bad_crf, content="true")
+  let bad_br = try {
+    ignore(@codec.RateControl::from_flags(None, Some("abc")))
+    false
+  } catch {
+    msg => "\{msg}".contains("invalid bitrate")
+  }
+  inspect(bad_br, content="true")
+}
+
+///|
+test "pixel format whitelist (FR-31)" {
+  let q = @codec.VideoQuality::from_flags(None, None, Some("yuv444p"))
+  inspect(q.describe(), content="encoder default quality yuv444p")
+  let rejected = try {
+    ignore(@codec.VideoQuality::from_flags(None, None, Some("nv12")))
+    false
+  } catch {
+    msg => "\{msg}".contains("unknown pixel format: nv12")
+  }
+  inspect(rejected, content="true")
+  inspect(
+    @codec.VideoQuality::default_quality().describe(),
+    content="encoder default quality yuv420p",
+  )
 }

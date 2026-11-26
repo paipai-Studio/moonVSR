@@ -72,7 +72,7 @@ encode_case() { # id out codec expect_codec
   TOTAL=$((TOTAL + 1))
   if "$BIN" upscale --in-dir "$SEQ/in" --out "$out" --engine cuda \
         --codec "$codec" --fps 24 --quiet > "$log" 2>&1 \
-      && grep -q "^output  : .*($codec, 24 fps, 6 frames)$" "$log"; then
+      && grep -q "^output  : .*($codec, 24 fps, 6 frames, " "$log"; then
     local info
     info="$(probe "$out")"
     # ffprobe csv order: codec_name width height pix_fmt nb_frames
@@ -201,13 +201,13 @@ else
   report_fail E09 "frame output regression" "FAIL ($(tail -1 "$LOG"))"
 fi
 
-# E10: output line records codec/fps/frame count
+# E10: output line records codec/fps/frame count (+ FR-31 quality info)
 TOTAL=$((TOTAL + 1))
 LOG="$WORK/log_E01.txt"
-if grep -q "^output  : .*a\.mp4 (h264, 24 fps, 6 frames)$" "$LOG"; then
+if grep -q "^output  : .*a\.mp4 (h264, 24 fps, 6 frames, encoder default quality yuv420p)$" "$LOG"; then
   report_pass E10 "output line records codec/fps/frames" "PASS"
 else
-  report_fail E10 "output line records codec/fps/frames" "FAIL"
+  report_fail E10 "output line records codec/fps/frames" "FAIL ($(grep '^output' "$LOG"))"
 fi
 
 echo "-----------------------------------------------------------------------------------------------"

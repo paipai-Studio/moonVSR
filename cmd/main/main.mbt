@@ -11,6 +11,8 @@ fn usage() -> String {
     #|          --out <video.mp4|video.mkv> encodes the sequence instead (FR-30):
     #|          [--codec h264|h265] (default h264) [--fps 24]; yuv420p output,
     #|          MP4 gets +faststart; --resume and --batch stay frame-output-only
+    #|          video quality (FR-31): [--crf 0..51] or [--bitrate 4M|2500k|4000]
+    #|          (mutually exclusive) [--pix-fmt yuv420p|yuv422p|yuv444p]
     #|          [--engine auto|cuda|webgpu|cpu]
     #|          FR-24 backend selection: auto tries cuda -> webgpu -> cpu;
     #|          an unavailable backend falls back with a "fallback:" log
@@ -1022,6 +1024,25 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     None => "h264"
   }
   let video_fps = int_flag(args, "--fps", 24)
+  // FR-31: rate control (crf/bitrate, mutually exclusive) + pixel format
+  let quality = match video_out {
+    Some(_) =>
+      @codec.VideoQuality::from_flags(
+        flag_value(args, "--crf"),
+        flag_value(args, "--bitrate"),
+        flag_value(args, "--pix-fmt"),
+      )
+    None =>
+      if (flag_value(args, "--crf") is Some(_)) ||
+        (flag_value(args, "--bitrate") is Some(_)) ||
+        (flag_value(args, "--pix-fmt") is Some(_)) {
+        raise Failure::Failure(
+          "--crf/--bitrate/--pix-fmt apply to video output (--out .mp4/.mkv); use --out-dir for frame output",
+        )
+      } else {
+        @codec.VideoQuality::default_quality()
+      }
+  }
   let mut encoder : @codec.FfmpegEncoder? = None
   let started = @env.now()
   let mut done = 0
@@ -1091,6 +1112,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
                 video_fps,
                 outputs[oi].width,
                 outputs[oi].height,
+                quality,
               )
               e.write_frame(outputs[oi])
               encoder = Some(e)
@@ -1122,7 +1144,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       let frames_done = e.finish()
       let codec_label = @codec.Codec::parse(codec_flag).label()
       println(
-        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames)",
+        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames, \{e.quality.describe()})",
       )
     }
     _ => ()
@@ -1293,6 +1315,25 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     None => "h264"
   }
   let video_fps = int_flag(args, "--fps", 24)
+  // FR-31: rate control (crf/bitrate, mutually exclusive) + pixel format
+  let quality = match video_out {
+    Some(_) =>
+      @codec.VideoQuality::from_flags(
+        flag_value(args, "--crf"),
+        flag_value(args, "--bitrate"),
+        flag_value(args, "--pix-fmt"),
+      )
+    None =>
+      if (flag_value(args, "--crf") is Some(_)) ||
+        (flag_value(args, "--bitrate") is Some(_)) ||
+        (flag_value(args, "--pix-fmt") is Some(_)) {
+        raise Failure::Failure(
+          "--crf/--bitrate/--pix-fmt apply to video output (--out .mp4/.mkv); use --out-dir for frame output",
+        )
+      } else {
+        @codec.VideoQuality::default_quality()
+      }
+  }
   let mut encoder : @codec.FfmpegEncoder? = None
   let started = @env.now()
   let mut done = 0
@@ -1354,6 +1395,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
                 video_fps,
                 result.width,
                 result.height,
+                quality,
               )
               e.write_frame(result)
               encoder = Some(e)
@@ -1407,7 +1449,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       let frames_done = e.finish()
       let codec_label = @codec.Codec::parse(codec_flag).label()
       println(
-        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames)",
+        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames, \{e.quality.describe()})",
       )
     }
     _ => ()

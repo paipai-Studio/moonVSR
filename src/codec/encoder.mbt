@@ -96,6 +96,143 @@ pub fn is_video_output(path : String) -> Bool {
 }
 
 ///|
+/// Rate-control mode (FR-31): encoder default (libx264 crf 23 / libx265
+/// crf 28), constant-quality CRF, or target bitrate. CRF and bitrate are
+/// mutually exclusive by design - ffmpeg would silently prefer one of them.
+pub enum RateControl {
+  Default
+  Crf(Int32)
+  Bitrate(String)
+}
+
+///|
+/// Parses an integer flag value (digits only); raises on anything else.
+fn codec_parse_int(s : String, what : String) -> Int32 raise {
+  let n = s.length()
+  if n == 0 {
+    raise Failure::Failure("invalid \{what}: \{s}")
+  }
+  let mut value = 0
+  for i in 0..<n {
+    let c = s.unsafe_get(i).to_int()
+    if c < 48 || c > 57 {
+      raise Failure::Failure("invalid \{what}: \{s}")
+    }
+    value = value * 10 + (c - 48)
+    if value > 100000 {
+      raise Failure::Failure("invalid \{what}: \{s}")
+    }
+  }
+  value
+}
+
+///|
+/// Validated ffmpeg -b:v value: "<digits>k" when the user passed a plain
+/// number (interpreted as kbps), otherwise digits + k/M kept as-is.
+fn codec_validate_bitrate(v : String) -> String raise {
+  let n = v.length()
+  if n == 0 {
+    raise Failure::Failure("invalid bitrate: \{v} (expected e.g. 4M, 2500k, 4000)")
+  }
+  let mut digits_end = n
+  let last = v.unsafe_get(n - 1).to_int()
+  if last == 107 || last == 75 {
+    digits_end = n - 1
+  } else if last == 109 || last == 77 {
+    digits_end = n - 1
+  }
+  if digits_end == 0 {
+    raise Failure::Failure("invalid bitrate: \{v} (expected e.g. 4M, 2500k, 4000)")
+  }
+  for i in 0..<digits_end {
+    let c = v.unsafe_get(i).to_int()
+    if c < 48 || c > 57 {
+      raise Failure::Failure(
+        "invalid bitrate: \{v} (expected e.g. 4M, 2500k, 4000)",
+      )
+    }
+  }
+  if digits_end == n {
+    "\{v}k"
+  } else {
+    v
+  }
+}
+
+///|
+pub fn RateControl::from_flags(
+  crf : String?,
+  bitrate : String?,
+) -> RateControl raise {
+  match (crf, bitrate) {
+    (Some(_), Some(_)) =>
+      raise Failure::Failure(
+        "--crf and --bitrate are mutually exclusive; pick one rate-control mode",
+      )
+    (Some(v), None) => {
+      let n = codec_parse_int(v, "crf")
+      if n < 0 || n > 51 {
+        raise Failure::Failure(
+          "crf must be within 0..51 (0 = lossless, 51 = worst), got \{v}",
+        )
+      }
+      Crf(n)
+    }
+    (None, Some(v)) => Bitrate(codec_validate_bitrate(v))
+    (None, None) => Default
+  }
+}
+
+///|
+pub fn RateControl::describe(self : RateControl) -> String {
+  match self {
+    Default => "encoder default quality"
+    Crf(n) => "crf \{n}"
+    Bitrate(b) => "bitrate \{b}"
+  }
+}
+
+///|
+/// Per-video quality/encoding options (FR-31): rate control + pixel format.
+pub struct VideoQuality {
+  rate : RateControl
+  pix_fmt : String
+}
+
+///|
+/// Builds the quality options from CLI flag values; unknown pixel formats
+/// are rejected against a whitelist of widely-decodable 8-bit formats.
+pub fn VideoQuality::from_flags(
+  crf : String?,
+  bitrate : String?,
+  pix_fmt : String?,
+) -> VideoQuality raise {
+  let pix = match pix_fmt {
+    Some(v) =>
+      match v {
+        "yuv420p" | "yuv422p" | "yuv444p" => v
+        other =>
+          raise Failure::Failure(
+            "unknown pixel format: \{other} (available: yuv420p, yuv422p, yuv444p)",
+          )
+      }
+    None => "yuv420p"
+  }
+  { rate: RateControl::from_flags(crf, bitrate), pix_fmt: pix }
+}
+
+///|
+/// Default quality (FR-30 behaviour): yuv420p, encoder default rate control.
+pub fn VideoQuality::default_quality() -> VideoQuality {
+  { rate: Default, pix_fmt: "yuv420p" }
+}
+
+///|
+pub fn VideoQuality::describe(self : VideoQuality) -> String {
+  "\{self.rate.describe()} \{self.pix_fmt}"
+}
+
+///|
 /// Streams encoded frames into an ffmpeg subprocess. One encoder instance
 /// writes exactly one output file.
 pub struct FfmpegEncoder {
@@ -105,6 +242,7 @@ pub struct FfmpegEncoder {
   frames : Ref[Int32]
   output : String
   codec : Codec
+  quality : VideoQuality
 }
 
 ///|
@@ -118,6 +256,7 @@ pub fn FfmpegEncoder::start(
   fps : Int32,
   width : Int32,
   height : Int32,
+  quality : VideoQuality,
 ) -> FfmpegEncoder raise {
   if width < 1 || height < 1 {
     raise Failure::Failure("video dimensions must be positive")
@@ -135,14 +274,19 @@ pub fn FfmpegEncoder::start(
   } else {
     ""
   }
+  let rate_flags = match quality.rate {
+    Default => ""
+    Crf(n) => " -crf \{n}"
+    Bitrate(b) => " -b:v \{b}"
+  }
   let cmd =
-    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0 -c:v \{codec.ffmpeg_encoder()} -pix_fmt yuv420p\{movflags} \"\{output}\""
+    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0 -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{movflags} \"\{output}\""
   let cmd_bytes = @utf8.encode(cmd)
   let handle = vsr_ffmpeg_open(cmd_bytes, cmd_bytes.length())
   if handle == 0L {
     raise Failure::Failure("failed to start ffmpeg: " + codec_error_string())
   }
-  { handle, width, height, frames: Ref(0), output, codec }
+  { handle, width, height, frames: Ref(0), output, codec, quality }
 }
 
 ///|
