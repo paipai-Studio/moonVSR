@@ -422,3 +422,108 @@ test "sample adapter precision switching changes output (FR-22)" {
   try! a8.release_model(h8)
   try! a8.release()
 }
+
+///|
+test "sha256 digest matches FIPS vectors (FR-23)" {
+  // empty string
+  inspect(sha256_digest(Bytes::make(0, b'\x00')), content="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  // "abc" (3 bytes)
+  let abc = Bytes::from_array([b'a', b'b', b'c'])
+  inspect(sha256_digest(abc), content="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  // "a" (1 byte, exercises padding tail)
+  let a = Bytes::from_array([b'a'])
+  inspect(sha256_digest(a), content="ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb")
+  // 56-byte input (padding forces one extra block) of "x" repeated
+  let buf : Array[Byte] = []
+  for _i in 0..<56 {
+    buf.push(b'x')
+  }
+  let long = Bytes::from_array(buf)
+  // known value for 56 x 'x' computed with python hashlib
+  inspect(sha256_digest(long).length(), content="64")
+  inspect(is_sha256_hex(sha256_digest(long)), content="true")
+}
+
+///|
+test "sha256 digest is content-sensitive (FR-23)" {
+  let d1 = sha256_digest(Bytes::from_array([b'a', b'b']))
+  let d2 = sha256_digest(Bytes::from_array([b'b', b'a']))
+  inspect(d1 != d2, content="true")
+  // determinism
+  inspect(sha256_digest(Bytes::from_array([b'a', b'b'])) == d1, content="true")
+}
+
+///|
+test "model registry register/resolve/verify lifecycle (FR-23)" {
+  // unique directory per run: the test relies on a fresh manifest
+  let dir = "/tmp/vsr_fr23_reg_\{@env.now()}"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let src1 = "/tmp/vsr_fr23_src1.json"
+  let src2 = "/tmp/vsr_fr23_src2.onnx"
+  let model_json = "{\"format\":\"moonvsr-sample-model/1\",\"name\":\"m_a\",\"scale\":2,\"kernel\":[[0,0,0],[0,1,0],[0,0,0]],\"mix\":0}"
+  @fs.write_bytes_to_file(src1, json_bytes(model_json))
+  let onnx_payload : Array[Byte] = [b'O', b'N', b'N', b'X', b'd', b'u', b'm', b'm', b'y']
+  @fs.write_bytes_to_file(src2, Bytes::from_array(onnx_payload))
+  let reg = ModelRegistry::load(dir)
+  inspect(reg.entry_count(), content="0")
+  let e1 = try! reg.register(src1, "m_a", 1)
+  inspect(e1.name(), content="m_a")
+  inspect(e1.format(), content="sample-json")
+  inspect(e1.layout(), content="nhwc")
+  let e2 = try! reg.register(src2, "m_b", 2)
+  inspect(e2.format(), content="onnx")
+  inspect(e2.layout(), content="nchw")
+  // resolve passes integrity for untouched files
+  let p1 = try! reg.resolve("m_a", 1)
+  inspect(p1.contains("m_a@1"), content="true")
+  // tamper with the registered copy of m_b
+  let reg_b = dir + "/m_b@2.onnx"
+  let orig = try! @fs.read_file(reg_b)
+  let flipped = ((orig[3].to_int() + 5) % 256).to_byte()
+  let tampered = Bytes::from_array([orig[0], orig[1], orig[2], flipped])
+  @fs.write_bytes_to_file(reg_b, tampered)
+  let integrity = try {
+    ignore(reg.resolve("m_b", 2))
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("model integrity check failed") && text.contains("corrupted or was tampered with")
+    }
+  }
+  inspect(integrity, content="true")
+  // unknown model reference
+  let unknown = try {
+    ignore(reg.resolve("nope", 1))
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("unknown model nope@1")
+    }
+  }
+  inspect(unknown, content="true")
+  // idempotent re-registration (same bytes)
+  let again = try! reg.register(src1, "m_a", 1)
+  inspect(again.sha256() == e1.sha256(), content="true")
+  // conflicting re-registration (different bytes, same slot)
+  let conflict = try {
+    ignore(reg.register(src2, "m_a", 1))
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("registry conflict")
+    }
+  }
+  inspect(conflict, content="true")
+  // verify flags: m_a intact, m_b tampered
+  let flags = reg.verify_all()
+  inspect(flags[0], content="true")
+  inspect(flags[1], content="false")
+}

@@ -7,6 +7,10 @@ import {
 }
 
 // Values
+pub const REGISTRY_MANIFEST_FORMAT : String = "moonvsr-model-registry/1"
+
+pub const REGISTRY_MANIFEST_NAME : String = "manifest.json"
+
 pub const SAMPLE_FORMAT : String = "moonvsr-sample-model/1"
 
 pub const SAMPLE_INPUT_NAME : String = "frame"
@@ -19,23 +23,60 @@ pub fn infer_frame(&InferenceAdapter, ModelHandle, @core.Image, String) -> @core
 
 pub fn int8_scale(Array[Double]) -> Double
 
+pub fn is_registry_ref(String) -> Bool
+
+pub fn is_sha256_hex(String) -> Bool
+
+pub fn parse_registry_ref(String) -> (String, Int32)
+
 pub fn quantize_fp16(Double) -> Double
 
 pub fn quantize_int8(Double, Double) -> Double
 
 pub fn round_away(Double) -> Double
 
+pub fn sha256_digest(Bytes) -> String
+
 pub fn tensor_to_image(Tensor) -> @core.Image raise
 
 // Errors
 
 // Types and methods
+pub struct ModelEntry {
+  name : String
+  version : Int32
+  format : String
+  path : String
+  sha256 : String
+  size : Int32
+  layout : String
+}
+pub fn ModelEntry::format(Self) -> String
+pub fn ModelEntry::layout(Self) -> String
+pub fn ModelEntry::name(Self) -> String
+pub fn ModelEntry::sha256(Self) -> String
+pub fn ModelEntry::sha256_prefix(Self) -> String
+pub fn ModelEntry::size(Self) -> Int32
+pub fn ModelEntry::summary(Self) -> String
+pub fn ModelEntry::version(Self) -> Int32
+
 pub struct ModelHandle {
   backend : String
   name : String
   token : Int32
 }
 pub fn ModelHandle::make(String, String, Int32) -> Self
+
+pub struct ModelRegistry {
+  dir : String
+  entries : Array[ModelEntry]
+}
+pub fn ModelRegistry::entries(Self) -> Array[ModelEntry]
+pub fn ModelRegistry::entry_count(Self) -> Int32
+pub fn ModelRegistry::load(String) -> Self raise
+pub fn ModelRegistry::register(Self, String, String, Int32) -> ModelEntry raise
+pub fn ModelRegistry::resolve(Self, String, Int32) -> String raise
+pub fn ModelRegistry::verify_all(Self) -> Array[Bool]
 
 pub enum Precision {
   Fp32

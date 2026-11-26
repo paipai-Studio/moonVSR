@@ -804,6 +804,47 @@ output  : out.ppm (32x24, precision=fp16)
 
 实测 **FR-22：11/11 通过**（CUDA 环境真机执行）。单元测试覆盖：Precision 解析（合法/非法）、FP16 量化性质（网格值不变/相对误差界/负数对称）、INT8 127 级网格与钳制、sample 适配器三档输出差异与 describe 精度标签、ONNX identity 输出精度生效、CLI 标识注入（PPM 头 + 拒绝无效精度 + 切换改变输出字节）。
 
+### 模型注册与版本管理（FR-23）
+
+`src/infer/registry.mbt` 实现本地模型注册表：以一个目录为单位管理注册的模型文件与元数据清单，注册时计算并记录 SHA-256 摘要（`src/infer/sha256.mbt`，FIPS 180-4 纯 MoonBit 实现，通过标准向量测试），解析模型引用时强制完整性校验。
+
+- **本地模型目录**：注册表根目录默认 `models/`（`--registry` 可指定），注册的模型以 `<name>@<version><ext>` 命名存放；
+- **元数据清单**：`manifest.json` 记录全部条目的 `name/version/format/path/sha256/size/layout`，带 `format: moonvsr-model-registry/1` 版本标识，加载时逐条校验（名称字符集、版本 ≥ 1、格式/layout 枚举、sha256 十六进制形态）；
+- **哈希校验**：`name@version` 引用解析时重算文件 SHA-256 并与清单比对，模型损坏（截断）或被篡改（字节翻转）均以 `model integrity check failed ... corrupted or was tampered with` 明确报错；文件缺失、清单损坏（非法 JSON）、未知引用、同名同版本冲突注册均给出明确错误。
+
+CLI 用法：
+
+```bash
+# 注册（幂等：同字节重注册成功并修复损坏副本；异字节冲突拒绝）
+main.exe models register --model fixtures/models/sample_unsharp_v1.json \
+  --name sample_unsharp --version 1 --registry models
+# 清单查看（含 sha256 前缀）
+main.exe models list --registry models
+# 全量完整性校验（任何条目失败退出码 1）
+main.exe models verify --registry models
+# 推理时按注册引用解析（--registry 缺省为 models/）
+main.exe infer --in in.ppm --out out.ppm --model sample_unsharp@1 --registry models
+```
+
+验收脚本 `tools/registry_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| G01 | register + list 展示 sha256 元数据 | PASS |
+| G02 | verify 完好注册表（2 ok，退出码 0） | PASS |
+| G03 | `name@version` 引用推理端到端（32x24） | PASS |
+| G04 | 篡改注册文件 → integrity check failed | PASS |
+| G05 | verify 检出篡改条目（退出码 1） | PASS |
+| G06 | 损坏（截断）→ integrity check failed | PASS |
+| G07 | 删除注册文件 → model file missing | PASS |
+| G08 | 未知模型引用 → unknown model | PASS |
+| G09 | 异字节同名同版本注册 → registry conflict | PASS |
+| G10 | 同字节幂等重注册 → 成功 | PASS |
+| G11 | 清单损坏（非法 JSON）→ 明确错误 | PASS |
+| G12 | 回归：普通路径推理不受影响 | PASS |
+
+实测 **FR-23：12/12 通过**。单元测试覆盖：SHA-256 FIPS 标准向量（空串/"abc"/"a"）、内容敏感性与确定性、注册表注册/解析/校验生命周期（篡改检出、未知引用、幂等重注册、冲突拒绝、verify 标志位）、CLI 端到端（注册/列表/引用推理 + 篡改检出）。
+
 ## 环境说明与限制
 
 ## 环境说明与限制

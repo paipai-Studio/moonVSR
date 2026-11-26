@@ -669,3 +669,71 @@ test "precision switching changes output bytes (FR-22)" {
   }
   inspect(diff_bytes > 0, content="true")
 }
+
+///|
+test "models register/list and infer via registry reference (FR-23)" {
+  let dir = "/tmp/vsr_fr23_cli"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let src = dir + "/src.json"
+  let regdir = dir + "/reg"
+  let inp = dir + "/in.ppm"
+  let outp = dir + "/out.ppm"
+  @fs.write_bytes_to_file(src, infer_identity_json(2))
+  @fs.write_bytes_to_file(inp, infer_test_ppm(6, 4))
+  run_models([
+    "moonvsr", "models", "register", "--model", src, "--name", "idreg",
+    "--version", "1", "--registry", regdir,
+  ])
+  run_models(["moonvsr", "models", "list", "--registry", regdir])
+  run_infer([
+    "moonvsr", "infer", "--in", inp, "--out", outp, "--model", "idreg@1",
+    "--registry", regdir,
+  ])
+  let payload = match read_output_bytes(outp) {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  inspect(ppm_plausible(payload, 12, 8), content="true")
+}
+
+///|
+test "infer via registry detects tampered model file (FR-23)" {
+  let dir = "/tmp/vsr_fr23_cli"
+  let regdir = dir + "/reg"
+  let inp = dir + "/in_t.ppm"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(4, 4))
+  // tamper with the registered copy (single byte flip)
+  let reg_file = regdir + "/idreg@1.json"
+  let orig = match read_output_bytes(reg_file) {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  if orig.length() > 4 {
+    let arr : Array[Byte] = []
+    for i in 0..<orig.length() {
+      arr.push(orig[i])
+    }
+    arr[2] = ((arr[2].to_int() + 3) % 256).to_byte()
+    @fs.write_bytes_to_file(reg_file, Bytes::from_array(arr))
+  }
+  let failed = try {
+    ignore(
+      run_infer([
+        "moonvsr", "infer", "--in", inp, "--out", dir + "/tampered.ppm",
+        "--model", "idreg@1", "--registry", regdir,
+      ]),
+    )
+    false
+  } catch {
+    msg => {
+      let text = "\{msg}"
+      text.contains("model integrity check failed") && text.contains("tampered")
+    }
+  }
+  inspect(failed, content="true")
+}

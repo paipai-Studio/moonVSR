@@ -23,6 +23,12 @@ fn usage() -> String {
     #|                                          with version + IO shape auto-validation;
     #|                                          FR-22 adds numeric precision modes with
     #|                                          the mode stamped into output + log
+    #|  models register --model <path> --name <n> [--version 1] [--registry <dir>]
+    #|  models list [--registry <dir>]
+    #|  models verify [--registry <dir>]
+    #|                                          FR-23 local model registry: sha256
+    #|                                          integrity + JSON metadata manifest;
+    #|  infer ... --model <name>@<version>      resolve through the registry
     #|
     #|quality presets (FR-15), applies to every upscale/bench command:
     #|  --quality speed|balanced|quality
@@ -1196,10 +1202,34 @@ fn open_model_binding(
 /// FR-20/21/22: infer command driver. --precision fp32|fp16|int8 selects
 /// the numeric path (FR-22); the chosen mode is applied inside the adapter
 /// and stamped into the output PPM header comment as well as the log.
+///|
+/// FR-23: resolves the --model argument. A plain filesystem path is
+/// returned as-is; `name@version` is resolved through the local model
+/// registry with sha256 integrity enforcement.
+fn resolve_model_arg(model_ref : String, registry_dir : String) -> String raise {
+  if @infer.is_registry_ref(model_ref) {
+    let (name, version) = @infer.parse_registry_ref(model_ref)
+    let reg = @infer.ModelRegistry::load(registry_dir)
+    reg.resolve(name, version)
+  } else {
+    model_ref
+  }
+}
+
+///|
+/// FR-20/21/22/23: infer command driver. --model accepts either a file
+/// path or a `name@version` registry reference; --precision fp32|fp16|int8
+/// selects the numeric path (FR-22); the chosen mode is applied inside the
+/// adapter and stamped into the output PPM header comment as well as the log.
 fn run_infer(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in")
   let output = required_flag(args, "--out")
-  let model_path = required_flag(args, "--model")
+  let model_ref = required_flag(args, "--model")
+  let registry_dir = match flag_value(args, "--registry") {
+    Some(d) => d
+    None => "models"
+  }
+  let model_path = resolve_model_arg(model_ref, registry_dir)
   let scale_flag = int_flag(args, "--scale", 0)
   let precision_s = match flag_value(args, "--precision") {
     Some(v) => v
@@ -1261,6 +1291,64 @@ fn run_infer(args : Array[String]) -> Unit raise {
 }
 
 ///|
+/// FR-23: model registry management (local directory, sha256 integrity,
+/// JSON metadata manifest).
+///   models register --model <path> --name <n> [--version 1] [--registry <dir>]
+///   models list     [--registry <dir>]
+///   models verify   [--registry <dir>]
+fn run_models(args : Array[String]) -> Unit raise {
+  let sub = if args.length() > 2 {
+    args[2]
+  } else {
+    ""
+  }
+  let dir = match flag_value(args, "--registry") {
+    Some(d) => d
+    None => "models"
+  }
+  if sub == "register" {
+    let model = required_flag(args, "--model")
+    let name = required_flag(args, "--name")
+    let version = int_flag(args, "--version", 1)
+    let reg = @infer.ModelRegistry::load(dir)
+    let entry = reg.register(model, name, version)
+    println("registered : \{entry.name()}@\{entry.version()} (\{entry.format()}, \{entry.size()} B)")
+    println("sha256     : \{entry.sha256()}")
+    println("registry   : \{dir} (\{reg.entry_count()} entries)")
+  } else if sub == "list" {
+    let reg = @infer.ModelRegistry::load(dir)
+    println("registry : \{dir} (\{reg.entry_count()} entries)")
+    for e in reg.entries() {
+      println("  " + e.summary())
+    }
+  } else if sub == "verify" {
+    let reg = @infer.ModelRegistry::load(dir)
+    let flags = reg.verify_all()
+    let entries = reg.entries()
+    let mut ok = 0
+    let mut bad = 0
+    for i in 0..<entries.length() {
+      if flags[i] {
+        println("ok       : " + entries[i].summary())
+        ok = ok + 1
+      } else {
+        println(
+          "tampered : \{entries[i].name()}@\{entries[i].version()} sha256 mismatch / file missing (expected \{entries[i].sha256_prefix()}..)",
+        )
+        bad = bad + 1
+      }
+    }
+    println("result   : \{ok} ok, \{bad} tampered/missing")
+    if bad > 0 {
+      @env.exit(1)
+    }
+  } else {
+    println(usage())
+    @env.exit(1)
+  }
+}
+
+///|
 fn main {
   let args = @env.args()
   if args.length() < 2 {
@@ -1286,6 +1374,8 @@ fn main {
       run_bench(args)
     } else if command == "infer" {
       run_infer(args)
+    } else if command == "models" {
+      run_models(args)
     } else {
       println(usage())
     }
