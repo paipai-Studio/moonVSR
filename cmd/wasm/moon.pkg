@@ -1,0 +1,8 @@
+import {
+  "moonvsr/src/core",
+  "moonvsr/src/infer",
+  "moonbitlang/x/fs",
+  "moonbitlang/core/env",
+}
+
+pkgtype(kind: "executable")

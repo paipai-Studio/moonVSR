@@ -932,6 +932,41 @@ main.exe bench --width 16 --height 12 --iters 100 --batch 3
 
 实测 **FR-25：13/13 通过**。单元测试覆盖：批处理入口可用性、批输出与逐帧像素一致（temporal=0 与 temporal>0 批内帧序语义）、非法参数拒绝（空批/超批/尺寸不齐）、config batch 键与 CLI flag 解析（默认关闭/显式开启/非法拒绝）、cpu 引擎编排退化与逐帧一致性。
 
+### Wasm 精简管线（FR-26）
+
+`cmd/wasm` 提供 Wasm 目标的精简模型入口：只依赖纯 MoonBit 包（`src/core` + `src/infer`），native-only 的 CUDA/WebGPU/ONNX 包不进入 Wasm 构建。精简模型 = `moonvsr-sample-model`（FR-20 统一推理适配器 + FR-22 精度模式），在 Wasm 运行时（moonrun，MoonBit 官方 JS/Wasm 运行时，提供 fs/async/WASI 胶水导入）内逐帧处理一段 PPM 帧序列（短视频片段）。
+
+构建与运行：
+
+```bash
+moon build --target wasm cmd/wasm          # 产物 _build/wasm/release/build/cmd/wasm/wasm.wasm
+# 处理一段短视频片段（8 帧 32x24 -> 64x48）
+moonrun _build/wasm/release/build/cmd/wasm/wasm.wasm \
+  fixtures/models/sample_unsharp_v1.json \
+  --in-dir frames/ --out-dir out/ [--precision fp32|fp16|int8]
+```
+
+- **语义与 native 一致**：走与 native `infer` 命令完全相同的适配器代码路径，输出 PPM 逐字节一致（WM04 实测 BYTE-IDENTICAL），输出头带 `precision=<mode>` 标签（FR-22）；
+- **运行时边界**：wasm 产物导出 `memory` + `_start`，fs/async/WASI 运行时导入由 moonrun 绑定（Node 原生 `WebAssembly.instantiate` 需自行提供胶水，或直接用 moonrun）；无文件系统语义依赖的 CPU 参考路径是 Wasm 环境下的精简模型形态；
+- **性能**：8 帧 32x24 片段在 moonrun 内 20 ms 完成（native 参考路径，无 GPU）。
+
+验收脚本 `tools/wasm_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| WM01 | wasm 模块在 Node 中编译成功（memory/_start 导出 + 运行时导入） | PASS |
+| WM02 | 无参运行打印 usage（exit 0） | PASS |
+| WM03 | 短视频片段端到端：8 帧 32x24 → 64x48 + summary | PASS |
+| WM04 | wasm 输出与 native infer 命令逐字节一致 | PASS |
+| WM05 | --precision int8：头标签 + 量化生效 | PASS |
+| WM06 | 非法精度明确拒绝 | PASS |
+| WM07 | 缺 --in-dir 明确拒绝 | PASS |
+| WM08 | 输出文件名与输入排序一致（8 帧齐全） | PASS |
+| WM09 | 处理耗时记录在 summary 行 | PASS |
+| WM10 | 回归：native 管线不受 wasm 入口影响 | PASS |
+
+实测 **FR-26：10/10 通过**（单测另含 flag 解析/必选参数/usage 断言 3 项）。单元测试覆盖：wasm CLI flag 解析、必选参数缺失的明确报错、usage 文本内容。
+
 ## 环境说明与限制
 
 - 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。
