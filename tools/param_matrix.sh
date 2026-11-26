@@ -251,7 +251,7 @@ fi
 # P12: output line records the quality parameters
 TOTAL=$((TOTAL + 1))
 run_enc "$WORK/p12.mp4" --crf 18 --pix-fmt yuv444p
-if grep -q "^output  : .*p12\.mp4 (h264, 24 fps, 8 frames, crf 18 yuv444p)$" "$WORK/last_log.txt"; then
+if grep -q "^output  : .*p12\.mp4 (h264, 24 fps, 8 frames, crf 18 yuv444p, no audio)$" "$WORK/last_log.txt"; then
   report_pass P12 "output line records quality" "PASS (crf 18 yuv444p)"
 else
   report_fail P12 "output line records quality" "FAIL ($(grep '^output' "$WORK/last_log.txt"))"

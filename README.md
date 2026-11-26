@@ -1044,6 +1044,41 @@ main.exe upscale --in-dir frames/ --out out.mp4 --bitrate 4M --fps 30
 
 实测 **FR-31：12/12 通过**。单元测试覆盖：码率控制解析（crf/bitrate/默认/互斥/范围/格式校验）、像素格式白名单、编码往返（含 quality 参数的 start 签名）；encode_matrix 同步适配 output 行新格式（含 quality 描述）。
 
+### 音轨输出：仅视频或带音轨（FR-32）
+
+视频输出默认仅视频（FR-30 行为不变）；`--audio <file>` 可选提供音频输入（任何 ffmpeg 可解格式——wav/mp3/aac/m4a/flac 等），复用混流进输出视频并重编码为 AAC（最广泛支持的音频 codec），`-shortest` 把两条流截断到较短时长保证音画同步。
+
+- **音轨可选**：不带 `--audio` 时输出只有 video 流（FR-30 回归）；帧目录模式（`--out-dir`）给 `--audio` 明确报错引导视频模式；音频文件缺失明确报错；
+- **音画同步实证**：等长音频（0.25s）下视频流 0.250s / 音频流 0.232s（差 0.018s）；2s 长音频下 `-shortest` 截断输出时长到 0.250s（= 视频时长）；
+- **与 codec/容器正交**：h264/h265 × mp4/mkv × 音轨组合全部可用（hevc + aac 实测）；`output` 行记录音轨状态（`audio aac` / `no audio`）。
+
+CLI 用法：
+
+```bash
+# 带音轨视频（音频重编码为 AAC，音画同步）
+main.exe upscale --in-dir frames/ --out out.mp4 --engine cuda --audio voice.aac
+# H.265 + 音轨 + MKV
+main.exe upscale --in-dir frames/ --out out.mkv --codec h265 --audio bgm.m4a
+# 仅视频（默认，省略 --audio）
+main.exe upscale --in-dir frames/ --out out.mp4 --engine cuda
+```
+
+验收脚本 `tools/audio_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| A01 | 仅视频回归：无 --audio → 单 video 流 | PASS |
+| A02 | 带音轨端到端：video(h264) + audio(aac) 双流 | PASS |
+| A03 | 音画同步：等长音频下流时长差 ≤ 0.2s（实测 0.018s） | PASS |
+| A04 | -shortest 截断：长音频 → 输出时长 = 视频时长（0.25s） | PASS |
+| A05 | MKV 容器音轨（video + aac） | PASS |
+| A06 | 音频文件缺失明确报错 | PASS |
+| A07 | 帧模式误用 --audio 明确拒绝 | PASS |
+| A08 | 输出行记录音轨状态（audio aac） | PASS |
+| A09 | H.265 + 音轨组合（hevc + aac） | PASS |
+
+实测 **FR-32：9/9 通过**。单元测试覆盖：音轨状态描述（audio_describe no audio/audio aac）；encode_matrix/param_matrix 的 output 行断言同步适配音轨后缀。
+
 ## 环境说明与限制
 
 - 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。（2026-11-26 更新：安装 ffmpeg 时顺带升级 mesa 后 llvmpipe Vulkan 可用，WebGPU 后端恢复可用，`probe` 现报告 `[available]`；backend_matrix 已改为动态探测两种环境形态。）

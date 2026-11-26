@@ -965,3 +965,24 @@ test "pixel format whitelist (FR-31)" {
     content="encoder default quality yuv420p",
   )
 }
+
+///|
+test "audio track describe video-only vs muxed (FR-32)" {
+  let img = @core.Image::blank(16, 12)
+  if @codec.FfmpegEncoder::available() {
+    let out = "/tmp/vsr32_wbtest.mp4"
+    let e = @codec.FfmpegEncoder::start(
+      out,
+      @codec.Codec::parse("h264"),
+      24,
+      16,
+      12,
+      @codec.VideoQuality::default_quality(),
+    )
+    inspect(e.audio_describe(), content="no audio")
+    e.write_frame(img)
+    inspect(e.finish(), content="1")
+  } else {
+    inspect(true, content="true")
+  }
+}

@@ -243,6 +243,7 @@ pub struct FfmpegEncoder {
   output : String
   codec : Codec
   quality : VideoQuality
+  audio : String
 }
 
 ///|
@@ -250,6 +251,11 @@ pub struct FfmpegEncoder {
 /// codec/container on the output path. The container follows the extension
 /// (.mp4 gets +faststart so players can start playback before the file is
 /// fully downloaded); yuv420p keeps the pixel format widely decodable.
+///
+/// FR-32: when `audio` names an existing media file it is added as a second
+/// input and muxed into the output as AAC; `-shortest` clips both streams to
+/// the shorter one so audio and video stay in sync. Without audio (empty
+/// string) the output is video-only.
 pub fn FfmpegEncoder::start(
   output : String,
   codec : Codec,
@@ -257,6 +263,7 @@ pub fn FfmpegEncoder::start(
   width : Int32,
   height : Int32,
   quality : VideoQuality,
+  audio~ : String = "",
 ) -> FfmpegEncoder raise {
   if width < 1 || height < 1 {
     raise Failure::Failure("video dimensions must be positive")
@@ -279,14 +286,22 @@ pub fn FfmpegEncoder::start(
     Crf(n) => " -crf \{n}"
     Bitrate(b) => " -b:v \{b}"
   }
+  // FR-32: optional audio mux-in as a second input, re-encoded to AAC (the
+  // most widely supported audio codec); -shortest clips both streams to the
+  // shorter duration so audio and video start and end in sync.
+  let audio_input = if audio != "" {
+    " -i \"\{audio}\" -c:a aac -shortest"
+  } else {
+    ""
+  }
   let cmd =
-    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0 -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{movflags} \"\{output}\""
+    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{movflags} \"\{output}\""
   let cmd_bytes = @utf8.encode(cmd)
   let handle = vsr_ffmpeg_open(cmd_bytes, cmd_bytes.length())
   if handle == 0L {
     raise Failure::Failure("failed to start ffmpeg: " + codec_error_string())
   }
-  { handle, width, height, frames: Ref(0), output, codec, quality }
+  { handle, width, height, frames: Ref(0), output, codec, quality, audio }
 }
 
 ///|
@@ -329,6 +344,17 @@ pub fn FfmpegEncoder::finish(self : FfmpegEncoder) -> Int32 raise {
     )
   }
   self.frames.val
+}
+
+///|
+/// FR-32: "audio aac" when an audio track was muxed in, "no audio" when the
+/// output is video-only.
+pub fn FfmpegEncoder::audio_describe(self : FfmpegEncoder) -> String {
+  if self.audio != "" {
+    "audio aac"
+  } else {
+    "no audio"
+  }
 }
 
 ///|

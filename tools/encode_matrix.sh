@@ -204,7 +204,7 @@ fi
 # E10: output line records codec/fps/frame count (+ FR-31 quality info)
 TOTAL=$((TOTAL + 1))
 LOG="$WORK/log_E01.txt"
-if grep -q "^output  : .*a\.mp4 (h264, 24 fps, 6 frames, encoder default quality yuv420p)$" "$LOG"; then
+if grep -q "^output  : .*a\.mp4 (h264, 24 fps, 6 frames, encoder default quality yuv420p, no audio)$" "$LOG"; then
   report_pass E10 "output line records codec/fps/frames" "PASS"
 else
   report_fail E10 "output line records codec/fps/frames" "FAIL ($(grep '^output' "$LOG"))"

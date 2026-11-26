@@ -13,6 +13,8 @@ fn usage() -> String {
     #|          MP4 gets +faststart; --resume and --batch stay frame-output-only
     #|          video quality (FR-31): [--crf 0..51] or [--bitrate 4M|2500k|4000]
     #|          (mutually exclusive) [--pix-fmt yuv420p|yuv422p|yuv444p]
+    #|          audio track (FR-32): [--audio <file>] muxes an audio input
+    #|          (re-encoded to AAC, -shortest keeps audio/video in sync)
     #|          [--engine auto|cuda|webgpu|cpu]
     #|          FR-24 backend selection: auto tries cuda -> webgpu -> cpu;
     #|          an unavailable backend falls back with a "fallback:" log
@@ -1043,6 +1045,28 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
         @codec.VideoQuality::default_quality()
       }
   }
+  // FR-32: optional audio track muxed into the video output; verified to
+  // exist up front (any ffmpeg-readable audio format, re-encoded to AAC).
+  let audio_path = match video_out {
+    Some(_) =>
+      match flag_value(args, "--audio") {
+        Some(v) => {
+          if !@fs.path_exists(v) {
+            raise Failure::Failure("audio file not found: \{v}")
+          }
+          v
+        }
+        None => ""
+      }
+    None =>
+      if flag_value(args, "--audio") is Some(_) {
+        raise Failure::Failure(
+          "--audio applies to video output (--out .mp4/.mkv); use --out-dir for frame output",
+        )
+      } else {
+        ""
+      }
+  }
   let mut encoder : @codec.FfmpegEncoder? = None
   let started = @env.now()
   let mut done = 0
@@ -1113,6 +1137,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
                 outputs[oi].width,
                 outputs[oi].height,
                 quality,
+                audio=audio_path,
               )
               e.write_frame(outputs[oi])
               encoder = Some(e)
@@ -1144,7 +1169,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       let frames_done = e.finish()
       let codec_label = @codec.Codec::parse(codec_flag).label()
       println(
-        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames, \{e.quality.describe()})",
+        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames, \{e.quality.describe()}, \{e.audio_describe()})",
       )
     }
     _ => ()
@@ -1334,6 +1359,28 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
         @codec.VideoQuality::default_quality()
       }
   }
+  // FR-32: optional audio track muxed into the video output; verified to
+  // exist up front (any ffmpeg-readable audio format, re-encoded to AAC).
+  let audio_path = match video_out {
+    Some(_) =>
+      match flag_value(args, "--audio") {
+        Some(v) => {
+          if !@fs.path_exists(v) {
+            raise Failure::Failure("audio file not found: \{v}")
+          }
+          v
+        }
+        None => ""
+      }
+    None =>
+      if flag_value(args, "--audio") is Some(_) {
+        raise Failure::Failure(
+          "--audio applies to video output (--out .mp4/.mkv); use --out-dir for frame output",
+        )
+      } else {
+        ""
+      }
+  }
   let mut encoder : @codec.FfmpegEncoder? = None
   let started = @env.now()
   let mut done = 0
@@ -1396,6 +1443,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
                 result.width,
                 result.height,
                 quality,
+                audio=audio_path,
               )
               e.write_frame(result)
               encoder = Some(e)
@@ -1449,7 +1497,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       let frames_done = e.finish()
       let codec_label = @codec.Codec::parse(codec_flag).label()
       println(
-        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames, \{e.quality.describe()})",
+        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames, \{e.quality.describe()}, \{e.audio_describe()})",
       )
     }
     _ => ()

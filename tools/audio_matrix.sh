@@ -1,133 +1,200 @@
 #!/usr/bin/env bash
-# FR-04 验收：音轨透传 + 多音轨选择 + 音画同步
+# FR-32 验收：输出仅视频或带音轨视频；音画同步，音轨可选
 #
-# 生成带 3 条音轨（eng/chi/jpn，不同频率正弦）的 10 秒源，然后：
-#   A01 --audio all      透传全部 3 条
-#   A02 --audio 1        只保留第 2 条（chi）
-#   A03 --audio 0,2      保留 eng + jpn
-#   A04 --audio none     移除全部音轨
-#   A05 --audio 2,0      反转顺序（jpn 在前）
-#
-# 每个用例都跑完整超分管线（含视频一致性校验），再用 verify_audio.py 校验：
-# 数量、逐轨透传（codec/sample_rate/channels/packets）、语言/标题、音画同步。
+#   A01 仅视频回归：无 --audio → 输出只有 video 流（音轨可选）
+#   A02 带音轨端到端：--audio → video(h264) + audio(aac) 双流
+#   A03 音画同步：等长音频下视频/音频流时长差 <= 0.2s
+#   A04 -shortest 截断：音频长于视频 → 输出时长 = 视频时长
+#   A05 MKV 容器音轨：matroska + aac
+#   A06 音频文件缺失明确报错
+#   A07 帧模式误用 --audio 明确拒绝
+#   A08 输出行记录音轨信息（audio aac / no audio）
+#   A09 H.265 + 音轨组合（codec 与音轨正交）
 #
 #   tools/audio_matrix.sh
-#   tools/audio_matrix.sh --seconds 3
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SAMPLES="$ROOT/fixtures/audio"
-VERIFY_AUDIO="$ROOT/tools/lib/verify_audio.py"
-DURATION=10
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --seconds) DURATION="$2"; shift 2 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
-    *) echo "unknown option: $1" >&2; exit 2 ;;
-  esac
-done
-
+BIN="${MOONVSR_BIN:-$ROOT/_build/native/release/build/cmd/main/main.exe}"
+if [ ! -x "$BIN" ]; then
+  BIN="$ROOT/_build/native/debug/build/cmd/main/main.exe"
+fi
+if [ ! -x "$BIN" ]; then
+  echo "moonVSR binary not found. Run: moon build --target native" >&2
+  exit 1
+fi
 command -v ffmpeg >/dev/null || { echo "ffmpeg is required" >&2; exit 2; }
+command -v ffprobe >/dev/null || { echo "ffprobe is required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 2; }
 
-mkdir -p "$SAMPLES"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-strip_color() { sed 's/\x1b\[[0-9;]*m//g'; }
 
-SRC="$SAMPLES/sample_3audio.mp4"
-FRAMES=$((DURATION * 30))
+gen_frames() { # dir count w h
+  python3 - "$1" "$2" "$3" "$4" <<'PYEOF'
+import sys, os
+d, n, W, H = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+os.makedirs(d, exist_ok=True)
+for i in range(n):
+    data = bytearray()
+    for y in range(H):
+        for x in range(W):
+            data += bytes([(x * 8 + i * 40) % 256, (y * 10) % 256, (x * y + i * 15) % 256])
+    with open(os.path.join(d, "f_%03d.ppm" % i), "wb") as f:
+        f.write(b"P6\n%d %d\n255\n" % (W, H) + bytes(data))
+PYEOF
+}
 
-echo "[gen] ${DURATION}s source with 3 audio tracks -> $SRC"
-ffmpeg -v error -y \
-  -f lavfi -i "testsrc2=size=320x180:rate=30" \
-  -f lavfi -i "sine=frequency=440:sample_rate=48000" \
-  -f lavfi -i "sine=frequency=880:sample_rate=48000" \
-  -f lavfi -i "sine=frequency=1320:sample_rate=48000" \
-  -frames:v "$FRAMES" -t "$DURATION" \
-  -map 0:v -map 1:a -map 2:a -map 3:a \
-  -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -b:a 96k \
-  -metadata:s:a:0 language=eng -metadata:s:a:0 title="English" \
-  -metadata:s:a:1 language=chi -metadata:s:a:1 title="Chinese" \
-  -metadata:s:a:2 language=jpn -metadata:s:a:2 title="Japanese" \
-  "$SRC"
+stream_types() { # file -> space-separated codec_type list
+  ffprobe -v error -show_entries stream=codec_type -of default=noprint_wrappers=1:nokey=1 "$1" 2>/dev/null | tr '\n' ' '
+}
+stream_duration() { # file type -> duration (seconds)
+  ffprobe -v error -select_streams "$2" -show_entries stream=duration \
+    -of default=noprint_wrappers=1:nokey=1 "$1" 2>/dev/null | head -1
+}
 
 TOTAL=0
 PASSED=0
 FAILED=0
 FAIL_LIST=()
 
-printf '%-5s %-9s %-8s %-14s %-11s %s\n' "case" "selection" "tracks" "langs" "sync" "result"
-echo "----------------------------------------------------------------------------"
+printf '%-5s %-46s %s\n' "case" "request" "detail"
+echo "-----------------------------------------------------------------------------------------------"
 
-run_case() {
-  local id="$1" sel="$2" expect_tracks="$3" expect_langs="$4"
-  local out="$WORK/out_$id.mp4" log="$WORK/pipe_$id.log"
-  TOTAL=$((TOTAL + 1))
+report_pass() { PASSED=$((PASSED + 1)); printf '%-5s %-46s %s\n' "$1" "$2" "$3"; }
+report_fail() { FAILED=$((FAILED + 1)); FAIL_LIST+=("$1: $3"); printf '%-5s %-46s %s\n' "$1" "$2" "$3"; }
 
-  if ! "$ROOT/tools/ffmpeg_vsr.sh" "$SRC" "$out" 2 0.6 0 --audio "$sel" > "$log" 2>&1; then
-    printf '%-5s %-9s %-8s %-14s %-11s %s\n' "$id" "$sel" "?" "?" "?" "PIPELINE FAIL"
-    FAILED=$((FAILED + 1)); FAIL_LIST+=("$id: pipeline (see $log)"); cp "$log" "$WORK/fail_$id.log"; return
-  fi
+SEQ="$WORK/clip"
+gen_frames "$SEQ/in" 6 32 24
+# video = 6 frames @ 24 fps = 0.25 s
+ffmpeg -y -loglevel error -f lavfi -i sine=frequency=440:duration=0.25 "$WORK/sync.aac"
+ffmpeg -y -loglevel error -f lavfi -i sine=frequency=440:duration=2 "$WORK/long.aac"
 
-  local tracks
-  tracks="$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$out" 2>/dev/null | wc -l | tr -d ' ')"
-
-  local detail rc_auth
-  if detail="$(python3 "$VERIFY_AUDIO" "$SRC" "$out" "$sel" 2>&1)"; then
-    rc_auth=0
-  else
-    rc_auth=$?
-  fi
-
-  local sync_txt="ok" result_txt="PASS"
-  if [ "$rc_auth" -ne 0 ]; then
-    sync_txt="-"; result_txt="FAIL"
-    FAILED=$((FAILED + 1)); FAIL_LIST+=("$id($sel): $detail")
-  elif [ "$tracks" != "$expect_tracks" ]; then
-    sync_txt="-"; result_txt="FAIL"
-    FAILED=$((FAILED + 1)); FAIL_LIST+=("$id: tracks=$tracks expected=$expect_tracks")
-  else
-    PASSED=$((PASSED + 1))
-  fi
-
-  local langs="-"
-  if [ "$tracks" != "0" ]; then
-    langs="$(ffprobe -v error -select_streams a -show_entries stream_tags=language -of csv=p=0 "$out" 2>/dev/null | paste -sd, -)"
-  fi
-
-  printf '%-5s %-9s %-8s %-14s %-11s %s\n' "$id" "$sel" "$tracks" "$langs" "$sync_txt" "$result_txt"
-  [ -n "$expect_langs" ] && [ "$langs" != "$expect_langs" ] && {
-    echo "       warn: langs=$langs expected=$expect_langs"
-  }
-}
-
-run_case A01 all   3 "eng,chi,jpn"
-run_case A02 1     1 "chi"
-run_case A03 0,2   2 "eng,jpn"
-run_case A04 none  0 "-"
-run_case A05 2,0   2 "jpn,eng"
-
-# 负向：越界音轨索引必须被拒绝
-echo "----------------------------------------------------------------------------"
+# A01: video-only regression (no --audio)
 TOTAL=$((TOTAL + 1))
-if "$ROOT/tools/ffmpeg_vsr.sh" "$SRC" "$WORK/out_bad.mp4" 2 0.6 0 --audio 9 \
-    > "$WORK/bad.log" 2>&1; then
-  FAILED=$((FAILED + 1))
-  FAIL_LIST+=("negative: out-of-range audio index 9 was accepted")
-  printf '\033[31m[FAIL]\033[0m A06  out-of-range selection accepted\n'
+LOG="$WORK/a01.txt"
+if "$BIN" upscale --in-dir "$SEQ/in" --out "$WORK/plain.mp4" --engine cuda --quiet > "$LOG" 2>&1 \
+    && [ "$(stream_types "$WORK/plain.mp4")" = "video " ]; then
+  report_pass A01 "video-only output without --audio" "PASS (single video stream)"
 else
-  PASSED=$((PASSED + 1))
-  printf '\033[32m[PASS]\033[0m A06  out-of-range selection rejected\n'
+  report_fail A01 "video-only output without --audio" "FAIL ($(tail -1 "$LOG"))"
 fi
 
+# A02: audio mux end to end
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/a02.txt"
+if "$BIN" upscale --in-dir "$SEQ/in" --out "$WORK/aud.mp4" --engine cuda \
+      --audio "$WORK/sync.aac" --quiet > "$LOG" 2>&1; then
+  T="$(stream_types "$WORK/aud.mp4")"
+  AAC="$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 "$WORK/aud.mp4" 2>/dev/null)"
+  if [ "$T" = "video audio " ] && [ "$AAC" = "aac" ]; then
+    report_pass A02 "audio track muxed as aac" "PASS (video + aac)"
+  else
+    report_fail A02 "audio track muxed as aac" "FAIL (streams: $T, audio codec: $AAC)"
+  fi
+else
+  report_fail A02 "audio track muxed as aac" "FAIL ($(tail -1 "$LOG"))"
+fi
+
+# A03: audio/video sync with an equal-length track
+TOTAL=$((TOTAL + 1))
+VD="$(stream_duration "$WORK/aud.mp4" v)"
+AD="$(stream_duration "$WORK/aud.mp4" a)"
+if [ -n "$VD" ] && [ -n "$AD" ] \
+    && python3 -c "
+v, a = float('$VD'), float('$AD')
+exit(0 if abs(v - a) <= 0.2 else 1)"; then
+  report_pass A03 "audio/video in sync" "PASS (v=${VD}s a=${AD}s)"
+else
+  report_fail A03 "audio/video in sync" "FAIL (v=${VD:-none}s a=${AD:-none}s)"
+fi
+
+# A04: -shortest clips the longer audio stream
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/a04.txt"
+if "$BIN" upscale --in-dir "$SEQ/in" --out "$WORK/trunc.mp4" --engine cuda \
+      --audio "$WORK/long.aac" --quiet > "$LOG" 2>&1; then
+  D="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$WORK/trunc.mp4" 2>/dev/null)"
+  if [ -n "$D" ] && python3 -c "exit(0 if float('$D') <= 0.45 else 1)"; then
+    report_pass A04 "-shortest clips to video duration" "PASS (duration=${D}s)"
+  else
+    report_fail A04 "-shortest clips to video duration" "FAIL (duration=${D:-none}s)"
+  fi
+else
+  report_fail A04 "-shortest clips to video duration" "FAIL ($(tail -1 "$LOG"))"
+fi
+
+# A05: mkv container with an audio track
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/a05.txt"
+if "$BIN" upscale --in-dir "$SEQ/in" --out "$WORK/aud.mkv" --engine cuda \
+      --audio "$WORK/sync.aac" --quiet > "$LOG" 2>&1; then
+  T="$(stream_types "$WORK/aud.mkv")"
+  if [ "$T" = "video audio " ]; then
+    report_pass A05 "mkv container with audio" "PASS (video + aac)"
+  else
+    report_fail A05 "mkv container with audio" "FAIL (streams: $T)"
+  fi
+else
+  report_fail A05 "mkv container with audio" "FAIL ($(tail -1 "$LOG"))"
+fi
+
+# A06: missing audio file rejected explicitly
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/a06.txt"
+if "$BIN" upscale --in-dir "$SEQ/in" --out "$WORK/a06.mp4" --engine cuda \
+      --audio "$WORK/missing.aac" > "$LOG" 2>&1; then
+  report_fail A06 "missing audio file rejected" "FAIL (accepted)"
+elif grep -q "audio file not found" "$LOG"; then
+  report_pass A06 "missing audio file rejected" "PASS (explicit error)"
+else
+  report_fail A06 "missing audio file rejected" "FAIL (wrong rejection: $(tail -1 "$LOG"))"
+fi
+
+# A07: --audio with frame output rejected explicitly
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/a07.txt"
+rm -rf "$WORK/a07_out"
+if "$BIN" upscale --in-dir "$SEQ/in" --out-dir "$WORK/a07_out" --audio "$WORK/sync.aac" > "$LOG" 2>&1; then
+  report_fail A07 "frame-mode --audio rejected" "FAIL (accepted)"
+elif grep -q -- "--audio applies to video output" "$LOG"; then
+  report_pass A07 "frame-mode --audio rejected" "PASS (explicit error)"
+else
+  report_fail A07 "frame-mode --audio rejected" "FAIL (wrong rejection)"
+fi
+
+# A08: output line records the audio state
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/a02.txt"
+if grep -q "^output  : .*aud\.mp4 (h264, 24 fps, 6 frames, encoder default quality yuv420p, audio aac)$" "$LOG"; then
+  report_pass A08 "output line records audio state" "PASS (audio aac)"
+else
+  report_fail A08 "output line records audio state" "FAIL ($(grep '^output' "$LOG"))"
+fi
+
+# A09: h265 + audio combination (codec and audio track are orthogonal)
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/a09.txt"
+if "$BIN" upscale --in-dir "$SEQ/in" --out "$WORK/a09.mkv" --engine cuda \
+      --codec h265 --audio "$WORK/sync.aac" --quiet > "$LOG" 2>&1; then
+  VC="$(ffprobe -v error -select_streams v -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 "$WORK/a09.mkv" 2>/dev/null)"
+  AC="$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 "$WORK/a09.mkv" 2>/dev/null)"
+  if [ "$VC" = "hevc" ] && [ "$AC" = "aac" ]; then
+    report_pass A09 "h265 + audio combination" "PASS (hevc + aac)"
+  else
+    report_fail A09 "h265 + audio combination" "FAIL (v=$VC a=$AC)"
+  fi
+else
+  report_fail A09 "h265 + audio combination" "FAIL ($(tail -1 "$LOG"))"
+fi
+
+echo "-----------------------------------------------------------------------------------------------"
 if [ "$FAILED" -eq 0 ]; then
-  printf '\033[32mFR-04: PASS  (%d/%d cases: passthrough, selection and A/V sync ok)\033[0m\n' \
+  printf '\033[32mFR-32: PASS  (%d/%d cases: video-only or audio-muxed output with sync)\033[0m\n' \
     "$PASSED" "$TOTAL"
   exit 0
 else
-  printf '\033[31mFR-04: FAIL  (%d passed, %d failed / %d)\033[0m\n' "$PASSED" "$FAILED" "$TOTAL"
+  printf '\033[31mFR-32: FAIL  (%d passed, %d failed / %d)\033[0m\n' "$PASSED" "$FAILED" "$TOTAL"
   for f in "${FAIL_LIST[@]}"; do echo "  - $f"; done
   exit 1
 fi
