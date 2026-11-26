@@ -892,6 +892,46 @@ output  : out.ppm (32x24) in 2 ms
 
 实测 **FR-24：12/12 通过**。单元测试覆盖：cpu 后端与参考管线一致性、ROI 内与全帧一致 + ROI 外双线性差异、时序窗口融合与 reset、参数校验（scale/window/tile/roi）、分辨率变化重置历史、describe 标识、CLI 端到端（--engine cpu、create_processor(cpu) 分支、engine 名解析）。
 
+### 批处理推理（FR-25）
+
+`--batch N`（1..8，默认 1 = 关闭）开启多帧合并推理：N 帧经一次会话提交给 CUDA 后端——Lanczos 水平/垂直 pass 以 `grid.z = N` 批量 dispatch，时序 finish pass 按批内帧序执行（帧 z 的历史 = 批前历史 + 批内帧 0..z-1 输出，与逐帧执行完全一致），输出**像素级一致**。传输侧使用 pinned staging：每批一次合并 H2D + 一次合并 D2H（替代 2N 次 per-frame PCIe 事务）。
+
+- **配置可关闭**：`--batch 1`（默认）走逐帧路径；config 键 `batch` 同样生效；非法值（0、>8）明确拒绝。
+- **自动退化逐帧**（可预期、日志有记录）：batch 行打印实际状态——tile 激活（`disabled (tile active)`）、roi 激活、引擎不支持批处理（cpu/webgpu）、旧版 `libvsr_cuda.so` 无批处理入口，均自动落到逐帧循环，输出不受影响。
+- **收益场景**：小帧高吞吐转码（GPU 未饱和、固定开销主导）——实测 16x12/24x18 帧 bench 吞吐 +80%~140%（33333→60000 fps、25000→60000 fps）；大帧场景传输/SM 饱和主导，批处理无净收益，建议保持默认关闭。
+- **批间时序衔接**：批结束时把批内最新输出 device-to-device 保留进历史槽（与逐帧旋转语义一致），跨批序列输出仍与逐帧逐字节一致（BT03 实测验证）。
+
+CLI 用法：
+
+```bash
+# 序列转码批处理（每 3 帧一次推理提交）
+main.exe upscale --in-dir frames/ --out-dir out/ --temporal 0.3 --batch 3
+# 显式关闭（默认即为关闭）
+main.exe upscale --in-dir frames/ --out-dir out/ --batch 1
+# bench 观察批处理吞吐
+main.exe bench --width 16 --height 12 --iters 100 --batch 3
+```
+
+验收脚本 `tools/batch_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| BT01 | 默认（无 --batch）= 关闭（batch : off） | PASS |
+| BT02 | --batch 3 序列端到端 + 批状态日志 | PASS |
+| BT03 | 批处理输出与逐帧像素一致（temporal on，跨批） | PASS |
+| BT04 | 吞吐提升：16x12 bench batch=3 vs 逐帧（33333→60000 fps） | PASS |
+| BT05 | raw 序列路径批处理端到端 | PASS |
+| BT06 | tile 激活自动退化逐帧（日志记录） | PASS |
+| BT07 | roi 激活自动退化逐帧 | PASS |
+| BT08 | cpu 引擎自动退化逐帧 | PASS |
+| BT09 | --batch 1 显式关闭 | PASS |
+| BT10 | 非法 --batch 99 明确拒绝 | PASS |
+| BT11 | config 文件 batch 键生效 | PASS |
+| BT12 | 回归：单帧 upscale 不受影响 | PASS |
+| BT13 | --resume 与 --batch 共存端到端 | PASS |
+
+实测 **FR-25：13/13 通过**。单元测试覆盖：批处理入口可用性、批输出与逐帧像素一致（temporal=0 与 temporal>0 批内帧序语义）、非法参数拒绝（空批/超批/尺寸不齐）、config batch 键与 CLI flag 解析（默认关闭/显式开启/非法拒绝）、cpu 引擎编排退化与逐帧一致性。
+
 ## 环境说明与限制
 
 - 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。

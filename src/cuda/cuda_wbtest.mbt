@@ -253,3 +253,96 @@ test "cuda rejects roi outside frame" {
   inspect(empty_roi, content="true")
   upscaler.release()
 }
+
+///|
+test "cuda batch entry is available (FR-25)" {
+  let upscaler = try! CudaUpscaler::create()
+  inspect(upscaler.batch_available(), content="true")
+  upscaler.release()
+}
+
+///|
+test "cuda batch matches per-frame output (FR-25)" {
+  let upscaler = try! CudaUpscaler::create()
+  let frames : Array[@core.Image] = []
+  for i in 0..<3 {
+    let img = @core.Image::blank(20, 14)
+    for y in 0..<14 {
+      for x in 0..<20 {
+        img.set_rgb(x, y, (x * 12 + i * 50) % 256, (y * 18 + i * 30) % 256, 77)
+      }
+    }
+    frames.push(img)
+  }
+  let batched = try! upscaler.process_batch(frames, 2, 0.5, 0.0, 1)
+  inspect(batched.length(), content="3")
+  upscaler.reset_temporal()
+  for i in 0..<3 {
+    let single = try! upscaler.process(frames[i], 2, 0.5, 0.0, 1, 0, None)
+    let diff = try! @core.max_abs_diff(batched[i], single)
+    inspect(diff, content="0")
+  }
+  upscaler.release()
+}
+
+///|
+test "cuda batch temporal matches per-frame order (FR-25)" {
+  let upscaler = try! CudaUpscaler::create()
+  let frames : Array[@core.Image] = []
+  for i in 0..<4 {
+    let img = @core.Image::blank(16, 12)
+    for y in 0..<12 {
+      for x in 0..<16 {
+        img.set_rgb(x, y, (x * 15 + i * 40) % 256, (y * 20 + i * 25) % 256, 130)
+      }
+    }
+    frames.push(img)
+  }
+  // batched run with temporal fusion: frame z must see the same history as
+  // per-frame execution would (batch outputs 0..z-1 first)
+  let batched = try! upscaler.process_batch(frames, 2, 0.4, 0.4, 3)
+  upscaler.reset_temporal()
+  for i in 0..<4 {
+    let single = try! upscaler.process(frames[i], 2, 0.4, 0.4, 3, 0, None)
+    let diff = try! @core.max_abs_diff(batched[i], single)
+    inspect(diff, content="0")
+  }
+  upscaler.release()
+}
+
+///|
+test "cuda batch rejects invalid input (FR-25)" {
+  let upscaler = try! CudaUpscaler::create()
+  let frame = @core.Image::blank(8, 6)
+  // empty batch
+  let empty : Array[@core.Image] = []
+  let bad_empty = try {
+    ignore(upscaler.process_batch(empty, 2, 0.0, 0.0, 1))
+    false
+  } catch {
+    msg => "\{msg}".contains("batch size must be within 1..8")
+  }
+  inspect(bad_empty, content="true")
+  // oversized batch
+  let many : Array[@core.Image] = []
+  for _i in 0..<9 {
+    many.push(frame)
+  }
+  let bad_many = try {
+    ignore(upscaler.process_batch(many, 2, 0.0, 0.0, 1))
+    false
+  } catch {
+    msg => "\{msg}".contains("batch size must be within 1..8")
+  }
+  inspect(bad_many, content="true")
+  // mixed resolutions
+  let mixed : Array[@core.Image] = [frame, @core.Image::blank(10, 8)]
+  let bad_mixed = try {
+    ignore(upscaler.process_batch(mixed, 2, 0.0, 0.0, 1))
+    false
+  } catch {
+    msg => "\{msg}".contains("batch frames must share one resolution")
+  }
+  inspect(bad_mixed, content="true")
+  upscaler.release()
+}

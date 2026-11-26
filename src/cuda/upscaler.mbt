@@ -28,6 +28,39 @@ extern "C" fn mbt_vsr_cuda_process(
 ) -> Int32 = "mbt_vsr_cuda_process"
 
 ///|
+#borrow(src)
+extern "C" fn mbt_vsr_cuda_batch_upload(
+  src : Bytes,
+  z : Int32,
+) -> Int32 = "mbt_vsr_cuda_batch_upload"
+
+///|
+extern "C" fn mbt_vsr_cuda_batch_begin(
+  batch : Int32,
+  src_width : Int32,
+  src_height : Int32,
+  scale : Int32,
+  window : Int32,
+) -> Int32 = "mbt_vsr_cuda_batch_begin"
+
+///|
+extern "C" fn mbt_vsr_cuda_batch_run(
+  sharpen_milli : Int32,
+  temporal_milli : Int32,
+  use_prev : Int32,
+) -> Int32 = "mbt_vsr_cuda_batch_run"
+
+///|
+#borrow(dst)
+extern "C" fn mbt_vsr_cuda_batch_download(
+  dst : Bytes,
+  z : Int32,
+) -> Int32 = "mbt_vsr_cuda_batch_download"
+
+///|
+extern "C" fn mbt_vsr_cuda_batch_available() -> Int32 = "mbt_vsr_cuda_batch_available"
+
+///|
 extern "C" fn mbt_vsr_cuda_reset() -> Unit = "mbt_vsr_cuda_reset"
 
 ///|
@@ -175,6 +208,85 @@ pub fn CudaUpscaler::process(
 ///|
 pub fn CudaUpscaler::reset_temporal(_self : CudaUpscaler) -> Unit {
   mbt_vsr_cuda_reset()
+}
+
+///|
+/// FR-25: true when the loaded libvsr_cuda.so exports the batch entry
+/// (older builds do not; the pipeline then falls back to per-frame calls).
+pub fn CudaUpscaler::batch_available(self : CudaUpscaler) -> Bool {
+  let _ = self
+  mbt_vsr_cuda_batch_available() != 0
+}
+
+///|
+/// FR-25: batched multi-frame inference on the CUDA path. Frames are packed
+/// into one contiguous host buffer so the batch takes a single H2D transfer,
+/// batched Lanczos launches (grid.z = batch) and a single D2H transfer; the
+/// temporal finish pass runs in batch order, keeping the outputs
+/// pixel-identical to per-frame execution. tile/roi are not part of the
+/// batch path (the pipeline orchestration falls back to per-frame calls for
+/// those options).
+pub fn CudaUpscaler::process_batch(
+  self : CudaUpscaler,
+  frames : Array[@core.Image],
+  scale : Int32,
+  sharpen : Double,
+  temporal : Double,
+  window : Int32,
+) -> Array[@core.Image] raise {
+  let _ = self
+  let batch = frames.length()
+  if batch < 1 || batch > 8 {
+    raise Failure::Failure("batch size must be within 1..8")
+  }
+  if scale < 1 || scale > 4 {
+    raise Failure::Failure("scale must be within 1..4")
+  }
+  if window != 1 && window != 3 && window != 5 && window != 7 {
+    raise Failure::Failure("window must be one of 1/3/5/7")
+  }
+  let w = frames[0].width
+  let h = frames[0].height
+  // session-style batch: frames go up/down one at a time through plain
+  // per-frame H2D/D2H transfers (no host-side packing), while the GPU side
+  // runs the Lanczos passes batched (grid.z = batch).
+  if mbt_vsr_cuda_batch_begin(batch, w, h, scale, window) != 0 {
+    raise Failure::Failure("CUDA batch begin failed: " + cuda_error_string())
+  }
+  for i in 0..<batch {
+    if frames[i].width != w || frames[i].height != h {
+      raise Failure::Failure(
+        "batch frames must share one resolution (frame \{i} is \{frames[i].width}x\{frames[i].height}, expected \{w}x\{h})",
+      )
+    }
+    if mbt_vsr_cuda_batch_upload(frames[i].to_rgba_bytes(), i) != 0 {
+      raise Failure::Failure(
+        "CUDA batch upload failed: " + cuda_error_string(),
+      )
+    }
+  }
+  let rc = mbt_vsr_cuda_batch_run(
+    to_milli(sharpen, 1500),
+    to_milli(temporal, 900),
+    1,
+  )
+  if rc != 0 {
+    raise Failure::Failure("CUDA batch process failed: " + cuda_error_string())
+  }
+  let dst_w = w * scale
+  let dst_h = h * scale
+  let dst_px = dst_w * dst_h * 4
+  let results : Array[@core.Image] = []
+  for i in 0..<batch {
+    let out = Bytes::make(dst_px, b'\x00')
+    if mbt_vsr_cuda_batch_download(out, i) != 0 {
+      raise Failure::Failure(
+        "CUDA batch download failed: " + cuda_error_string(),
+      )
+    }
+    results.push(@core.Image::from_rgba_bytes(dst_w, dst_h, out))
+  }
+  results
 }
 
 ///|

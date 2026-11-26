@@ -11,6 +11,7 @@
 
 #define VSR_TAPS 7
 #define VSR_MAX_HIST 6
+#define VSR_MAX_BATCH 8
 
 typedef struct VsrRegion {
   int x;      // output region origin (full-frame coords)
@@ -31,6 +32,23 @@ static int g_src_px = 0;
 static int g_mid_px = 0;
 static int g_cur_px = 0;
 static int g_out_px = 0;
+// FR-25 batched inference: dedicated device buffers so the per-frame path is
+// untouched (single-frame capacity state stays independent).
+static uchar4 *g_src_b = nullptr;
+static uchar4 *g_mid_b = nullptr;
+static uchar4 *g_cur_b = nullptr;
+static uchar4 *g_out_b = nullptr;
+static int g_src_b_px = 0;
+static int g_mid_b_px = 0;
+static int g_cur_b_px = 0;
+static int g_out_b_px = 0;
+// FR-25: pinned host staging so each batch takes exactly two PCIe transfers
+// (one merged H2D, one merged D2H); per-frame upload/download is a plain
+// host memcpy into/from the staging area.
+static unsigned char *g_pin_src = nullptr;
+static unsigned char *g_pin_dst = nullptr;
+static size_t g_pin_src_bytes = 0;
+static size_t g_pin_dst_bytes = 0;
 static uchar4 *g_hist[VSR_MAX_HIST] = {nullptr};
 static int g_hist_cap[VSR_MAX_HIST] = {0};
 static int g_hist_count = 0;  // stored frames (max 6), newest at slot 0
@@ -539,6 +557,243 @@ int vsr_cuda_process(const unsigned char *src, int src_w, int src_h,
   return 0;
 }
 
+// FR-25 batched inference, session style: begin() reserves the batch device
+// buffers, upload()/download() move one frame at a time (plain per-frame
+// H2D/D2H, no host-side packing on the caller side), run() does the batched
+// Lanczos launches (grid.z = batch) plus the temporal finish pass frame by
+// frame in batch order so every frame sees exactly the same history as in
+// per-frame execution - outputs stay pixel-identical. tile/roi are not part
+// of the batch path (callers fall back to per-frame processing for those).
+static int g_bs_active = 0;
+static int g_bs_batch = 0;
+static int g_bs_src_w = 0;
+static int g_bs_src_h = 0;
+static int g_bs_scale = 0;
+static int g_bs_dst_w = 0;
+static int g_bs_dst_h = 0;
+static int g_bs_window = 0;
+
+int vsr_cuda_batch_begin(int batch, int src_w, int src_h, int scale,
+                         int window) {
+  if (batch < 1 || batch > VSR_MAX_BATCH || src_w <= 0 || src_h <= 0 ||
+      scale < 1) {
+    snprintf(g_error, sizeof(g_error), "invalid batch argument");
+    return -2;
+  }
+  if (window != 1 && window != 3 && window != 5 && window != 7) {
+    snprintf(g_error, sizeof(g_error), "window must be one of 1/3/5/7");
+    return -2;
+  }
+  if (ensure_stream() != 0) {
+    return -1;
+  }
+  int dst_w = src_w * scale;
+  int dst_h = src_h * scale;
+  int src_px = src_w * src_h;
+  int out_px = dst_w * dst_h;
+  // horizontal pass region (tile=0): all source rows, full output width
+  int mid_px = dst_w * src_h;
+  if (ensure_buf(&g_src_b, &g_src_b_px, src_px * batch) != 0 ||
+      ensure_buf(&g_mid_b, &g_mid_b_px, mid_px * batch) != 0 ||
+      ensure_buf(&g_cur_b, &g_cur_b_px, out_px * batch) != 0 ||
+      ensure_buf(&g_out_b, &g_out_b_px, out_px * batch) != 0) {
+    return -1;
+  }
+  size_t need_src = (size_t)src_px * 4 * batch;
+  size_t need_dst = (size_t)out_px * 4 * batch;
+  if (g_pin_src == nullptr || g_pin_src_bytes < need_src) {
+    if (g_pin_src != nullptr) {
+      cudaFreeHost(g_pin_src);
+      g_pin_src = nullptr;
+      g_pin_src_bytes = 0;
+    }
+    if (cudaMallocHost((void **)&g_pin_src, need_src) != cudaSuccess) {
+      g_pin_src = nullptr;
+      set_error("cudaMallocHost(batch src)");
+      return -1;
+    }
+    g_pin_src_bytes = need_src;
+  }
+  if (g_pin_dst == nullptr || g_pin_dst_bytes < need_dst) {
+    if (g_pin_dst != nullptr) {
+      cudaFreeHost(g_pin_dst);
+      g_pin_dst = nullptr;
+      g_pin_dst_bytes = 0;
+    }
+    if (cudaMallocHost((void **)&g_pin_dst, need_dst) != cudaSuccess) {
+      g_pin_dst = nullptr;
+      set_error("cudaMallocHost(batch dst)");
+      return -1;
+    }
+    g_pin_dst_bytes = need_dst;
+  }
+  // FR-11: a resolution change invalidates stored history.
+  if (g_hist_count > 0 && (g_hist_w != dst_w || g_hist_h != dst_h)) {
+    g_hist_count = 0;
+  }
+  g_bs_active = 1;
+  g_bs_batch = batch;
+  g_bs_src_w = src_w;
+  g_bs_src_h = src_h;
+  g_bs_scale = scale;
+  g_bs_dst_w = dst_w;
+  g_bs_dst_h = dst_h;
+  g_bs_window = window;
+  return 0;
+}
+
+int vsr_cuda_batch_upload(const unsigned char *src, int z) {
+  if (!g_bs_active || z < 0 || z >= g_bs_batch || src == nullptr) {
+    snprintf(g_error, sizeof(g_error),
+             "batch upload outside an active session");
+    return -2;
+  }
+  size_t frame_bytes = (size_t)g_bs_src_w * g_bs_src_h * 4;
+  memcpy(g_pin_src + (size_t)z * frame_bytes, src, frame_bytes);
+  return 0;
+}
+
+int vsr_cuda_batch_run(int sharpen_milli, int temporal_milli, int use_prev) {
+  if (!g_bs_active) {
+    snprintf(g_error, sizeof(g_error), "batch run outside an active session");
+    return -2;
+  }
+  int batch = g_bs_batch;
+  int src_w = g_bs_src_w;
+  int src_h = g_bs_src_h;
+  int scale = g_bs_scale;
+  int dst_w = g_bs_dst_w;
+  int dst_h = g_bs_dst_h;
+  int window = g_bs_window;
+  int src_px = src_w * src_h;
+  int out_px = dst_w * dst_h;
+  int mid_px = dst_w * src_h;
+  int half = (window - 1) / 2;
+
+  // one merged pinned H2D for the whole batch
+  size_t total_src = (size_t)src_px * 4 * batch;
+  if (cudaMemcpyAsync(g_src_b, g_pin_src, total_src, cudaMemcpyHostToDevice,
+                      g_stream) != cudaSuccess) {
+    set_error("cudaMemcpyAsync(H2D batch)");
+    return -1;
+  }
+
+  float sharpen = (float)sharpen_milli / 1000.0f;
+  float scale_f = (float)scale;
+  dim3 block(8, 8);
+  VsrRegion reg_h = {0, 0, dst_w, src_h, 0, 0, src_w, src_h};
+  VsrRegion reg_v = {0, 0, dst_w, dst_h, 0, 0, dst_w, src_h};
+  VsrRegion reg_f = {0, 0, dst_w, dst_h, 0, 0, dst_w, dst_h};
+  dim3 grid_h((reg_h.w + 7) / 8, (reg_h.h + 7) / 8, batch);
+  dim3 grid_v((reg_v.w + 7) / 8, (reg_v.h + 7) / 8, batch);
+  for (int z = 0; z < batch; ++z) {
+    lanczos_h_kernel<<<grid_h, block, 0, g_stream>>>(
+        g_src_b + (size_t)z * src_px, g_mid_b + (size_t)z * mid_px, src_w,
+        reg_h, scale_f);
+    lanczos_v_kernel<<<grid_v, block, 0, g_stream>>>(
+        g_mid_b + (size_t)z * mid_px, g_cur_b + (size_t)z * out_px, reg_v,
+        scale_f);
+  }
+
+  // Temporal finish pass, frame by frame in batch order: frame z sees the
+  // pre-batch history plus the batch outputs 0..z-1, exactly as per-frame
+  // execution would.
+  int base_count = g_hist_count;
+  for (int z = 0; z < batch; ++z) {
+    int hist_used = 0;
+    if (use_prev != 0 && half > 0 && temporal_milli > 0 && base_count + z > 0) {
+      hist_used = half < base_count + z ? half : base_count + z;
+    }
+    VsrHistSet hist;
+    memset(&hist, 0, sizeof(hist));
+    hist.count = hist_used;
+    if (hist_used > 0) {
+      double denom = (double)hist_used * ((double)hist_used + 1.0) / 2.0;
+      for (int i = 0; i < hist_used; ++i) {
+        double w = (double)temporal_milli * (double)(hist_used - i) / denom;
+        int wm = (int)(w + 0.5);
+        if (wm < 0) {
+          wm = 0;
+        }
+        if (wm > 900) {
+          wm = 900;
+        }
+        hist.weights_milli[i] = wm;
+        // slot 0 is the newest frame: batch outputs first (frame z-1 .. 0),
+        // then the global history slots (slot 0 = newest global frame).
+        if (i < z) {
+          hist.ptrs[i] = g_out_b + (size_t)(z - 1 - i) * out_px;
+        } else {
+          hist.ptrs[i] = g_hist[i - z];
+        }
+      }
+    }
+    dim3 grid_f((reg_f.w + 7) / 8, (reg_f.h + 7) / 8);
+    finish_kernel<<<grid_f, block, 0, g_stream>>>(
+        g_cur_b + (size_t)z * out_px, g_out_b + (size_t)z * out_px, dst_w,
+        sharpen, hist, reg_f);
+  }
+  if (cudaGetLastError() != cudaSuccess) {
+    set_error("kernel launch batch");
+    return -1;
+  }
+
+  // Retain the newest outputs as history: the batch output area is
+  // overwritten by the next batch, so the surviving frames are copied
+  // device-to-device into the per-slot buffers (slot 0 = newest).
+  int hist_slots = half > 0 ? half : 1;
+  if (hist_slots > VSR_MAX_HIST) {
+    hist_slots = VSR_MAX_HIST;
+  }
+  int keep = hist_slots < base_count + batch ? hist_slots : base_count + batch;
+  const uchar4 *old_ptrs[VSR_MAX_HIST];
+  for (int j = 0; j < VSR_MAX_HIST; ++j) {
+    old_ptrs[j] = g_hist[j];
+  }
+  for (int i = 0; i < keep; ++i) {
+    if (ensure_buf(&g_hist[i], &g_hist_cap[i], out_px) != 0) {
+      return -1;
+    }
+    const uchar4 *src_ptr =
+        i < batch ? (const uchar4 *)(g_out_b + (size_t)(batch - 1 - i) * out_px)
+                  : old_ptrs[i - batch];
+    if (src_ptr != (const uchar4 *)g_hist[i]) {
+      if (cudaMemcpyAsync(g_hist[i], src_ptr, (size_t)out_px * 4,
+                          cudaMemcpyDeviceToDevice,
+                          g_stream) != cudaSuccess) {
+        set_error("cudaMemcpyAsync(D2D history)");
+        return -1;
+      }
+    }
+  }
+  g_hist_count = keep;
+  g_hist_w = dst_w;
+  g_hist_h = dst_h;
+  // one merged pinned D2H for the whole batch
+  size_t total_dst = (size_t)out_px * 4 * batch;
+  if (cudaMemcpyAsync(g_pin_dst, g_out_b, total_dst, cudaMemcpyDeviceToHost,
+                      g_stream) != cudaSuccess) {
+    set_error("cudaMemcpyAsync(D2H batch)");
+    return -1;
+  }
+  if (cudaStreamSynchronize(g_stream) != cudaSuccess) {
+    set_error("cudaStreamSynchronize");
+    return -1;
+  }
+  return 0;
+}
+
+int vsr_cuda_batch_download(unsigned char *dst, int z) {
+  if (!g_bs_active || z < 0 || z >= g_bs_batch || dst == nullptr) {
+    snprintf(g_error, sizeof(g_error),
+             "batch download outside an active session");
+    return -2;
+  }
+  size_t frame_bytes = (size_t)g_bs_dst_w * g_bs_dst_h * 4;
+  memcpy(dst, g_pin_dst + (size_t)z * frame_bytes, frame_bytes);
+  return 0;
+}
+
 void vsr_cuda_shutdown(void) {
   if (g_stream != nullptr) {
     cudaStreamDestroy(g_stream);
@@ -548,6 +803,20 @@ void vsr_cuda_shutdown(void) {
   cudaFree(g_mid);
   cudaFree(g_cur);
   cudaFree(g_out);
+  cudaFree(g_src_b);
+  cudaFree(g_mid_b);
+  cudaFree(g_cur_b);
+  cudaFree(g_out_b);
+  if (g_pin_src != nullptr) {
+    cudaFreeHost(g_pin_src);
+    g_pin_src = nullptr;
+    g_pin_src_bytes = 0;
+  }
+  if (g_pin_dst != nullptr) {
+    cudaFreeHost(g_pin_dst);
+    g_pin_dst = nullptr;
+    g_pin_dst_bytes = 0;
+  }
   for (int i = 0; i < VSR_MAX_HIST; ++i) {
     cudaFree(g_hist[i]);
     g_hist[i] = nullptr;
@@ -555,6 +824,8 @@ void vsr_cuda_shutdown(void) {
   }
   g_src = g_mid = g_cur = g_out = nullptr;
   g_src_px = g_mid_px = g_cur_px = g_out_px = 0;
+  g_src_b = g_mid_b = g_cur_b = g_out_b = nullptr;
+  g_src_b_px = g_mid_b_px = g_cur_b_px = g_out_b_px = 0;
   g_hist_count = 0;
   g_hist_w = 0;
   g_hist_h = 0;

@@ -16,6 +16,10 @@ typedef int (*name_fn)(char *, int);
 typedef int (*mem_fn)(void);
 typedef int (*process_fn)(const unsigned char *, int, int, unsigned char *,
                           int, int, int, int, int, int, int, int, int, int);
+typedef int (*batch_begin_fn)(int, int, int, int, int);
+typedef int (*batch_upload_fn)(const unsigned char *, int);
+typedef int (*batch_run_fn)(int, int, int);
+typedef int (*batch_download_fn)(unsigned char *, int);
 typedef void (*reset_fn)(void);
 typedef void (*shutdown_fn)(void);
 typedef const char *(*error_fn)(void);
@@ -24,6 +28,10 @@ static available_fn p_available = NULL;
 static name_fn p_name = NULL;
 static mem_fn p_mem = NULL;
 static process_fn p_process = NULL;
+static batch_begin_fn p_batch_begin = NULL;
+static batch_upload_fn p_batch_upload = NULL;
+static batch_run_fn p_batch_run = NULL;
+static batch_download_fn p_batch_download = NULL;
 static reset_fn p_reset = NULL;
 static shutdown_fn p_shutdown = NULL;
 static error_fn p_error = NULL;
@@ -47,6 +55,12 @@ static int try_open(const char *path) {
     p_available = NULL;
     return -2;
   }
+  // FR-25: the batch entries are optional so older libvsr_cuda.so builds
+  // keep working; MoonBit falls back to per-frame processing when missing.
+  p_batch_begin = (batch_begin_fn)dlsym(h, "vsr_cuda_batch_begin");
+  p_batch_upload = (batch_upload_fn)dlsym(h, "vsr_cuda_batch_upload");
+  p_batch_run = (batch_run_fn)dlsym(h, "vsr_cuda_batch_run");
+  p_batch_download = (batch_download_fn)dlsym(h, "vsr_cuda_batch_download");
   g_lib = h;
   return 0;
 }
@@ -157,6 +171,66 @@ void mbt_vsr_cuda_shutdown(void) {
     g_lib = NULL;
     g_tried = 0;
   }
+}
+
+// FR-25: 1 when the loaded .so exports the batch session entries, 0
+// otherwise (older builds); callers fall back to per-frame processing on 0.
+int mbt_vsr_cuda_batch_available(void) {
+  if (ensure_loaded() != 0) {
+    return 0;
+  }
+  return (p_batch_begin != NULL && p_batch_upload != NULL &&
+          p_batch_run != NULL && p_batch_download != NULL)
+             ? 1
+             : 0;
+}
+
+int mbt_vsr_cuda_batch_begin(int batch, int src_w, int src_h, int scale,
+                             int window) {
+  if (ensure_loaded() != 0 || p_batch_begin == NULL) {
+    snprintf(g_err, sizeof(g_err),
+             "libvsr_cuda.so has no batch entries (stale build; rebuild cuda/)");
+    return -2;
+  }
+  int rc = p_batch_begin(batch, src_w, src_h, scale, window);
+  if (rc != 0) {
+    snprintf(g_err, sizeof(g_err), "%s", p_error());
+  }
+  return rc;
+}
+
+int mbt_vsr_cuda_batch_upload(const unsigned char *src, int z) {
+  if (ensure_loaded() != 0 || p_batch_upload == NULL) {
+    return -2;
+  }
+  int rc = p_batch_upload(src, z);
+  if (rc != 0) {
+    snprintf(g_err, sizeof(g_err), "%s", p_error());
+  }
+  return rc;
+}
+
+int mbt_vsr_cuda_batch_run(int sharpen_milli, int temporal_milli,
+                           int use_prev) {
+  if (ensure_loaded() != 0 || p_batch_run == NULL) {
+    return -2;
+  }
+  int rc = p_batch_run(sharpen_milli, temporal_milli, use_prev);
+  if (rc != 0) {
+    snprintf(g_err, sizeof(g_err), "%s", p_error());
+  }
+  return rc;
+}
+
+int mbt_vsr_cuda_batch_download(unsigned char *dst, int z) {
+  if (ensure_loaded() != 0 || p_batch_download == NULL) {
+    return -2;
+  }
+  int rc = p_batch_download(dst, z);
+  if (rc != 0) {
+    snprintf(g_err, sizeof(g_err), "%s", p_error());
+  }
+  return rc;
 }
 
 int mbt_vsr_cuda_error(char *buf, int cap) {

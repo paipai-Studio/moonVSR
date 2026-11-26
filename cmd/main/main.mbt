@@ -57,6 +57,10 @@ fn usage() -> String {
     #|                         unless given explicitly)
     #|  --tile 0|<32..2048>    tile edge in output pixels; 0 = whole frame (default).
     #|                         Tiled runs are pixel-exact with untiled ones.
+    #|  --batch 1|<2..8>       FR-25 batched inference: N frames per inference
+    #|                         call (cuda path; tile/roi runs fall back to the
+    #|                         per-frame loop). 1 = off (default). Outputs stay
+    #|                         pixel-identical to per-frame processing.
     #|  --roi x,y,w,h          region of interest in source pixels (FR-14): only the
     #|                         ROI is super-resolved; the rest keeps its un-enhanced
     #|                         content (bilinear resample), boundary stays natural
@@ -425,6 +429,7 @@ pub struct PipelineConfig {
   antiflicker : String
   window : Int32
   tile : Int32
+  batch : Int32
   roi : (Int32, Int32, Int32, Int32)?
   quality : String
 }
@@ -487,6 +492,7 @@ fn resolve_config(
   let mut engine = "auto"
   let mut scale = 2
   let mut tile = 0
+  let mut batch = 1
   let mut roi : (Int32, Int32, Int32, Int32)? = None
   let mut cfg_model : String? = None
   let mut cfg_sharpen : Double? = None
@@ -507,6 +513,7 @@ fn resolve_config(
           "antiflicker" => antiflicker = parse_antiflicker(value)
           "window" => cfg_window = Some(parse_int(value))
           "tile" => tile = parse_int(value)
+          "batch" => batch = parse_int(value)
           "roi" => roi = parse_roi(value)
           other => raise Failure::Failure("unknown config key: \{other}")
         }
@@ -587,6 +594,10 @@ fn resolve_config(
     Some(v) => tile = parse_int(v)
     None => ()
   }
+  match flag_value(args, "--batch") {
+    Some(v) => batch = parse_int(v)
+    None => ()
+  }
   match flag_value(args, "--roi") {
     Some(v) => roi = parse_roi(v)
     None => ()
@@ -607,7 +618,13 @@ fn resolve_config(
       temporal = 0.0
     }
   }
-  { model, engine, scale, sharpen, temporal, antiflicker, window, tile, roi, quality }
+  // FR-25: batching is off (1) by default; 2..8 frames per inference call.
+  if batch < 1 || batch > 8 {
+    raise Failure::Failure(
+      "batch must be within 1..8 (1 disables batching)",
+    )
+  }
+  { model, engine, scale, sharpen, temporal, antiflicker, window, tile, batch, roi, quality }
 }
 
 ///|
@@ -616,7 +633,7 @@ fn PipelineConfig::summary(self : PipelineConfig) -> String {
     Some((rx, ry, rw, rh)) => "roi=\{rx},\{ry},\{rw},\{rh}"
     None => "roi=off"
   }
-  "config  : quality=\{self.quality} model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} antiflicker=\{self.antiflicker} window=\{self.window} tile=\{self.tile} \{roi_txt}"
+  "config  : quality=\{self.quality} model=\{self.model} scale=\{self.scale} sharpen=\{self.sharpen} temporal=\{self.temporal} antiflicker=\{self.antiflicker} window=\{self.window} tile=\{self.tile} batch=\{self.batch} \{roi_txt}"
 }
 
 ///|
@@ -644,6 +661,7 @@ fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
     "antiflicker = \{cfg.antiflicker}\n" +
     "window = \{cfg.window}\n" +
     "tile = \{cfg.tile}\n" +
+    "batch = \{cfg.batch}\n" +
     "roi = \{roi_txt}\n"
   @fs.write_bytes_to_file(path, ascii_bytes(text))
   println("config-out: \{path}")
@@ -741,6 +759,86 @@ fn create_processor(engine : String) -> Processor raise {
   let upscaler = @core.CpuUpscaler::create()
   println("device  : " + upscaler.describe())
   Cpu(upscaler)
+}
+
+///|
+/// FR-25: per-frame fallback used when batching is off or unavailable.
+fn Processor::process_all(
+  self : Processor,
+  frames : Array[@core.Image],
+  options : @gpu.UpscaleOptions,
+) -> Array[@core.Image] raise {
+  let results : Array[@core.Image] = []
+  for i in 0..<frames.length() {
+    results.push(self.process(frames[i], options))
+  }
+  results
+}
+
+///|
+/// FR-25: batched multi-frame inference. Falls back to per-frame processing
+/// whenever batching cannot preserve semantics (batch off, single frame,
+/// unsupported engine, tile/roi active, batch entry missing), so enabling
+/// the option never changes the output.
+fn Processor::process_frames(
+  self : Processor,
+  frames : Array[@core.Image],
+  options : @gpu.UpscaleOptions,
+  batch : Int32,
+) -> Array[@core.Image] raise {
+  if batch <= 1 || frames.length() <= 1 {
+    return self.process_all(frames, options)
+  }
+  match self {
+    Cuda(upscaler) => {
+      let roi_free = match options.roi {
+        None => true
+        Some(_) => false
+      }
+      if upscaler.batch_available() && options.tile == 0 && roi_free {
+        upscaler.process_batch(
+          frames,
+          options.scale,
+          options.sharpen,
+          options.temporal,
+          options.window,
+        )
+      } else {
+        self.process_all(frames, options)
+      }
+    }
+    _ => self.process_all(frames, options)
+  }
+}
+
+///|
+/// FR-25: one-line batch status for the run log ("batch   : ...").
+fn Processor::batch_status(
+  self : Processor,
+  options : @gpu.UpscaleOptions,
+  batch : Int32,
+) -> String {
+  if batch <= 1 {
+    return "off"
+  }
+  match self {
+    Cuda(upscaler) => {
+      let roi_free = match options.roi {
+        None => true
+        Some(_) => false
+      }
+      if !upscaler.batch_available() {
+        "unavailable (libvsr_cuda.so has no batch entry)"
+      } else if options.tile != 0 {
+        "disabled (tile active)"
+      } else if !roi_free {
+        "disabled (roi active)"
+      } else {
+        "\{batch} frames per inference"
+      }
+    }
+    _ => "disabled (engine does not support batching)"
+  }
 }
 
 ///|
@@ -857,6 +955,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     tile=cfg.tile,
     roi=cfg.roi,
   )
+  println("batch   : " + processor.batch_status(options, cfg.batch))
   // FR-17 checkpoint resume for raw sequences (expected output size is known
   // from --width/--height x scale; output names are out_XXXXXX.ppm).
   let resume_on = has_flag(args, "--resume")
@@ -894,16 +993,18 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   let mut done = 0
   let mut skipped = 0
   let mut warmed = false
-  for i in 0..<count {
-    if resume_on && plan[i] {
+  let mut idx = 0
+  while idx < count {
+    if resume_on && plan[idx] {
       skipped = skipped + 1
-      println("frame \{i + 1}/\{count} | skipped (already done)")
+      println("frame \{idx + 1}/\{count} | skipped (already done)")
+      idx = idx + 1
       continue
     }
-    if !warmed && need_warmup && i > 0 {
+    if !warmed && need_warmup && idx > 0 {
       // Raw paths rebuild the causal history the same way as --in-dir: replay
       // every previous frame so the history matches an uninterrupted run.
-      for widx in 0..<i {
+      for widx in 0..<idx {
         let img = @core.decode_raw_frame(
           raw,
           data,
@@ -917,25 +1018,44 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       }
       warmed = true
     }
-    let frame_started = @env.now()
-    let frame = @core.decode_raw_frame(
-      raw,
-      data,
-      i * frame_size,
-      width,
-      height,
-      matrix,
-      range,
-    )
-    let result = processor.process(frame, options)
-    let ppm = @core.encode_ppm(result)
-    @fs.write_bytes_to_file(
-      output_dir + "/out_" + zero_pad(i, 6) + ".ppm",
-      Bytes::from_array(ppm[:]),
-    )
-    let frame_ms = @env.now() - frame_started
-    done = done + 1
-    println("frame \{i + 1}/\{count} | \{frame_ms} ms | raw -> ppm")
+    // FR-25: collect the next group of consecutive pending frames for one
+    // batched inference call (batch=1 keeps the per-frame path).
+    let group : Array[Int32] = []
+    let mut g = idx
+    while g < count && group.length() < cfg.batch {
+      if !(resume_on && plan[g]) {
+        group.push(g)
+      }
+      g = g + 1
+    }
+    let group_started = @env.now()
+    let inputs : Array[@core.Image] = []
+    for gi in 0..<group.length() {
+      inputs.push(
+        @core.decode_raw_frame(
+          raw,
+          data,
+          group[gi] * frame_size,
+          width,
+          height,
+          matrix,
+          range,
+        ),
+      )
+    }
+    let outputs = processor.process_frames(inputs, options, cfg.batch)
+    for oi in 0..<group.length() {
+      let result = outputs[oi]
+      let ppm = @core.encode_ppm(result)
+      @fs.write_bytes_to_file(
+        output_dir + "/out_" + zero_pad(group[oi], 6) + ".ppm",
+        Bytes::from_array(ppm[:]),
+      )
+    }
+    let frame_ms = @env.now() - group_started
+    done = done + group.length()
+    println("frame \{done}/\{count} | \{frame_ms} ms | raw -> ppm")
+    idx = g
   }
   let elapsed = @env.now() - started
   let skip_txt = if skipped > 0 {
@@ -1027,6 +1147,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     tile=cfg.tile,
     roi=cfg.roi,
   )
+  println("batch   : " + processor.batch_status(options, cfg.batch))
   println(cfg.summary())
   let quiet = match flag_value(args, "--quiet") {
     Some(_) => true
@@ -1071,13 +1192,14 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   let mut total_ms : UInt64 = 0UL
   let mut min_ms : UInt64 = 0UL
   let mut max_ms : UInt64 = 0UL
-  for idx in 0..<total {
-    let name = files[idx]
+  let mut idx = 0
+  while idx < total {
     if resume_on && plan[idx] {
       skipped = skipped + 1
       if !quiet {
         println("frame \{idx + 1}/\{total} | skipped (already done)")
       }
+      idx = idx + 1
       continue
     }
     if !warmed && need_warmup && idx > 0 {
@@ -1090,28 +1212,51 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       }
       warmed = true
     }
-    let frame_started = @env.now()
-    let image = @core.parse_ppm(@fs.read_file(input_dir + "/" + name))
-    let result = processor.process(image, options)
-    let ppm = @core.encode_ppm(result)
-    @fs.write_bytes_to_file(output_dir + "/" + name, Bytes::from_array(ppm[:]))
-    let frame_ms = @env.now() - frame_started
-    done = done + 1
-    total_ms = total_ms + frame_ms
-    if done == 1 || frame_ms < min_ms {
-      min_ms = frame_ms
+    // FR-25: collect the next group of consecutive pending frames so they go
+    // through one batched inference call (batch=1 or a fallback engine keeps
+    // the per-frame path via process_frames).
+    let group : Array[Int32] = []
+    let mut g = idx
+    while g < total && group.length() < cfg.batch {
+      if !(resume_on && plan[g]) {
+        group.push(g)
+      }
+      g = g + 1
     }
-    if frame_ms > max_ms {
-      max_ms = frame_ms
+    let group_started = @env.now()
+    let inputs : Array[@core.Image] = []
+    for gi in 0..<group.length() {
+      let gname = files[group[gi]]
+      inputs.push(@core.parse_ppm(@fs.read_file(input_dir + "/" + gname)))
     }
-    if !quiet {
-      let elapsed = @env.now() - started
-      let avg_ms = (elapsed.to_double() / done.to_double()).to_int()
-      let eta_s = (total - done) * avg_ms / 1000
-      println(
-        "frame \{done}/\{total} | \{frame_ms} ms | avg \{avg_ms} ms | eta \{eta_s} s",
+    let outputs = processor.process_frames(inputs, options, cfg.batch)
+    for oi in 0..<group.length() {
+      let gname = files[group[oi]]
+      let result = outputs[oi]
+      let ppm = @core.encode_ppm(result)
+      @fs.write_bytes_to_file(
+        output_dir + "/" + gname,
+        Bytes::from_array(ppm[:]),
       )
+      let frame_ms = @env.now() - group_started
+      done = done + 1
+      total_ms = total_ms + frame_ms
+      if done == 1 || frame_ms < min_ms {
+        min_ms = frame_ms
+      }
+      if frame_ms > max_ms {
+        max_ms = frame_ms
+      }
+      if !quiet {
+        let elapsed = @env.now() - started
+        let avg_ms = (elapsed.to_double() / done.to_double()).to_int()
+        let eta_s = (total - done) * avg_ms / 1000
+        println(
+          "frame \{done}/\{total} | \{frame_ms} ms | avg \{avg_ms} ms | eta \{eta_s} s",
+        )
+      }
     }
+    idx = g
   }
   let elapsed = @env.now() - started
   let avg_total = if done > 0 { total_ms / done.to_uint64() } else { 0UL }
@@ -1152,7 +1297,6 @@ fn run_bench(args : Array[String]) -> Unit raise {
   let height = int_flag(args, "--height", 180)
   let iters = int_flag(args, "--iters", 10)
   let cfg = resolve_config(args, 0.0)
-  let frame = synthetic_frame(width, height)
   let processor = create_processor(cfg.engine)
   save_config_if_requested(cfg, args)
   let options = @gpu.UpscaleOptions::new(
@@ -1163,17 +1307,31 @@ fn run_bench(args : Array[String]) -> Unit raise {
     tile=cfg.tile,
     roi=cfg.roi,
   )
-  ignore(processor.process(frame, options))
+  // FR-25: bench runs the batched path when --batch > 1; the fps figure
+  // always reports per-frame throughput (total frames / wall time).
+  let frames_per_iter = if cfg.batch > 1 { cfg.batch } else { 1 }
+  let frames : Array[@core.Image] = []
+  for _ in 0..<frames_per_iter {
+    frames.push(synthetic_frame(width, height))
+  }
+  println("batch   : " + processor.batch_status(options, cfg.batch))
+  ignore(processor.process_frames(frames, options, cfg.batch))
   processor.reset_temporal()
   let started = @env.now()
   for _ in 0..<iters {
-    ignore(processor.process(frame, options))
+    ignore(processor.process_frames(frames, options, cfg.batch))
   }
   let elapsed = @env.now() - started
-  let per_frame = elapsed.to_double() / iters.to_double()
+  let total_frames = iters * frames_per_iter
+  let per_frame = elapsed.to_double() / total_frames.to_double()
   let fps = if per_frame > 0.0 { 1000.0 / per_frame } else { 0.0 }
+  let mode_txt = if cfg.batch > 1 {
+    " | batch \{cfg.batch} (FR-25)"
+  } else {
+    ""
+  }
   println(
-    "\{width}x\{height} -> \{width * cfg.scale}x\{height * cfg.scale} | scale x\{cfg.scale} | \{iters} frames in \{elapsed} ms | \{per_frame} ms/frame | \{fps} fps",
+    "\{width}x\{height} -> \{width * cfg.scale}x\{height * cfg.scale} | scale x\{cfg.scale} | \{total_frames} frames in \{elapsed} ms | \{per_frame} ms/frame | \{fps} fps\{mode_txt}",
   )
   processor.release()
 }

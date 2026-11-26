@@ -784,3 +784,73 @@ test "engine name parsing accepts cpu and rejects others (FR-24)" {
   }
   inspect(rejected, content="true")
 }
+
+///|
+test "resolve_config parses batch flag and config key (FR-25)" {
+  let dir = "/tmp/vsr_fr25_cfg"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let cfgpath = dir + "/b.cfg"
+  @fs.write_bytes_to_file(cfgpath, ascii_bytes("engine = cuda\nbatch = 3\ntemporal = 0.2\n"))
+  let cfg = resolve_config(["moonvsr", "upscale", "--config", cfgpath], 0.0)
+  inspect(cfg.batch, content="3")
+  let cli = resolve_config(
+    ["moonvsr", "upscale", "--batch", "4"],
+    0.0,
+  )
+  inspect(cli.batch, content="4")
+  // default keeps batching off
+  let off = resolve_config(["moonvsr", "upscale"], 0.0)
+  inspect(off.batch, content="1")
+  let rejected = try {
+    ignore(resolve_config(["moonvsr", "upscale", "--batch", "99"], 0.0))
+    false
+  } catch {
+    msg => "\{msg}".contains("batch must be within 1..8")
+  }
+  inspect(rejected, content="true")
+}
+
+///|
+test "process_frames on cpu engine matches per-frame loop (FR-25)" {
+  let frames : Array[@core.Image] = []
+  for i in 0..<3 {
+    let img = @core.Image::blank(10, 8)
+    for y in 0..<8 {
+      for x in 0..<10 {
+        img.set_rgb(x, y, (x * 25 + i * 40) % 256, (y * 30) % 256, 90)
+      }
+    }
+    frames.push(img)
+  }
+  let processor = create_processor("cpu")
+  let options = @gpu.UpscaleOptions::new(
+    scale=2,
+    sharpen=0.4,
+    temporal=0.0,
+    window=1,
+    tile=0,
+    roi=None,
+  )
+  // the cpu engine has no batch path: process_frames falls back to the
+  // per-frame loop, so results must equal a manual loop
+  let batched = processor.process_frames(frames, options, 4)
+  let manual : Array[@core.Image] = []
+  for i in 0..<frames.length() {
+    manual.push(processor.process(frames[i], options))
+  }
+  inspect(batched.length(), content="3")
+  for i in 0..<3 {
+    inspect(try! @core.max_abs_diff(batched[i], manual[i]), content="0")
+  }
+  // batch off goes through the same fallback
+  let single = processor.process_frames(frames, options, 1)
+  for i in 0..<3 {
+    inspect(try! @core.max_abs_diff(single[i], manual[i]), content="0")
+  }
+  processor.release()
+}
