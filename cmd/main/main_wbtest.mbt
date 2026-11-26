@@ -986,3 +986,104 @@ test "audio track describe video-only vs muxed (FR-32)" {
     inspect(true, content="true")
   }
 }
+
+///|
+test "quality report json shape with and without metrics (FR-33)" {
+  let cfg = resolve_config(["moonvsr", "upscale", "--engine", "cuda"], 0.2)
+  let timing = ReportTiming::{
+    total_ms: 42UL,
+    frames: 6,
+    avg_ms: 7UL,
+    min_ms: 5UL,
+    max_ms: 12UL,
+    fps: 142.8,
+  }
+  let metrics = Some(ReportMetrics::{
+    psnr_avg: 42.5,
+    psnr_min: 40.1,
+    psnr_max: 44.9,
+    frames_compared: 6,
+  })
+  let report = QualityReport::{
+    cfg,
+    codec: "h264",
+    video_fps: 24,
+    is_video: true,
+    timing,
+    metrics,
+  }
+  let text = report.to_json().stringify()
+  inspect(text.contains("\"config\":{\"model\":\""), content="true")
+  inspect(text.contains("\"psnr_avg_db\":42.5"), content="true")
+  inspect(text.contains("\"frames_compared\":6"), content="true")
+  // no metrics -> JSON null
+  let bare = QualityReport::{
+    cfg,
+    codec: "h264",
+    video_fps: 24,
+    is_video: false,
+    timing,
+    metrics: None,
+  }
+  inspect(bare.to_json().stringify().contains("\"metrics\":null"), content="true")
+}
+
+///|
+test "quality report csv row flattens config/timing/metrics (FR-33)" {
+  let cfg = resolve_config(["moonvsr", "upscale"], 0.2)
+  let report = QualityReport::{
+    cfg,
+    codec: "h264",
+    video_fps: 24,
+    is_video: true,
+    timing: ReportTiming::{
+      total_ms: 42UL,
+      frames: 6,
+      avg_ms: 7UL,
+      min_ms: 5UL,
+      max_ms: 12UL,
+      fps: 142.8,
+    },
+    metrics: None,
+  }
+  let csv = report.to_csv()
+  let lines = csv.split("\n").to_array()
+  inspect(lines[0].has_prefix("model,engine,scale,"), content="true")
+  inspect(lines[0].contains("psnr_avg_db"), content="true")
+  // no metrics -> the psnr columns stay empty
+  inspect(lines[1].contains(",,,") , content="true")
+  inspect(lines[1].contains(",h264,"), content="true")
+}
+
+///|
+test "metrics collector accumulates and clamps psnr (FR-33)" {
+  let c = MetricsCollector::create()
+  inspect(c.metrics() is None, content="true")
+  let a = @core.Image::blank(8, 6)
+  let b = @core.Image::blank(8, 6)
+  for y in 0..<6 {
+    for x in 0..<8 {
+      a.set_rgb(x, y, x * 30, y * 40, 90)
+      b.set_rgb(x, y, x * 30, y * 40, 90)
+    }
+  }
+  c.compare(a, b, "f_000.ppm")
+  // same frame -> psnr caps at the 99 dB reporting ceiling
+  let m = c.metrics()
+  inspect(m is None, content="false")
+  let mm = match m {
+    Some(v) => v
+    None => fail("metrics should not be empty")
+  }
+  inspect(mm.frames_compared, content="1")
+  inspect(mm.psnr_avg, content="99")
+  // mismatched size raises with a clear message
+  let big = @core.Image::blank(16, 12)
+  let failed = try {
+    ignore(c.compare(big, b, "f_001.ppm"))
+    false
+  } catch {
+    msg => "\{msg}".contains("reference frame f_001.ppm")
+  }
+  inspect(failed, content="true")
+}

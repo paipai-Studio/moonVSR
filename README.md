@@ -1079,6 +1079,50 @@ main.exe upscale --in-dir frames/ --out out.mp4 --engine cuda
 
 实测 **FR-32：9/9 通过**。单元测试覆盖：音轨状态描述（audio_describe no audio/audio aac）；encode_matrix/param_matrix 的 output 行断言同步适配音轨后缀。
 
+### 质量报告文件（FR-33）
+
+序列模式支持 `--report <file.json|file.csv>` 输出质量报告（格式跟随扩展名）：**配置**（model/engine/scale/sharpen/temporal/antiflicker/window/tile/batch/roi/quality + 视频模式的 fps/codec）、**耗时**（total_ms/frames/avg_ms/min_ms/max_ms/fps）与**指标（若计算）**——`--ref-dir <dir>` 提供参考帧目录时逐帧计算 PSNR（avg/min/max/frames_compared），未提供时 JSON 的 `metrics` 为 `null`、CSV 的 psnr 列留空。
+
+- **参数校验**：report 扩展名非 .json/.csv 明确拒绝；`--ref-dir` 必须配合 `--report`（指标只写入报告）；ref 目录缺失、ref 帧尺寸与输出不符（报错含帧名上下文）明确报错；单帧模式给 `--report` 明确报错引导序列模式；
+- **PSNR 语义**：相同帧钳制在 99 dB 报告上限（JSON 保持有限数值）；有损参考帧场景 PSNR 落在现实范围（实测 28.1 dB）；
+- **JSON/CSV 内容对齐**：同一数据两种序列化——JSON 为 config/timing/metrics 三对象嵌套（metrics 空缺为 null），CSV 为单行扁平化（23 列表头 + 空列）。
+
+CLI 用法：
+
+```bash
+# 带指标的质量报告（参考帧目录与输出同分辨率）
+main.exe upscale --in-dir frames/ --out-dir out/ --engine cuda \
+  --report report.json --ref-dir refs/
+# CSV 汇总（无指标）
+main.exe upscale --in-raw clip.rgb24 --width 640 --height 360 \
+  --out-dir out/ --report summary.csv
+```
+
+JSON 报告示例（节选）：
+
+```json
+{"config":{"model":"default","engine":"cuda","scale":2,...,"codec":"h264"},
+ "timing":{"total_ms":3,"frames":4,"avg_ms":0,...,"fps":1333.3},
+ "metrics":{"psnr_avg_db":28.1,"psnr_min_db":27.9,"psnr_max_db":28.4,"frames_compared":4}}
+```
+
+验收脚本 `tools/report_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| R01 | JSON 报告三对象 + PSNR 指标（实测 28.1 dB） | PASS |
+| R02 | 无 --ref-dir → metrics 为 null | PASS |
+| R03 | CSV 表头 + 单行扁平化 + 空 psnr 列 | PASS |
+| R04 | config/timing 字段与 CLI 一致（cpu/scale 3） | PASS |
+| R05 | report 扩展名非法拒绝（r.txt） | PASS |
+| R06 | --ref-dir 无 --report 明确拒绝 | PASS |
+| R07 | ref 目录缺失明确报错 | PASS |
+| R08 | ref 帧尺寸不符明确报错（含帧名上下文） | PASS |
+| R09 | 单帧模式拒绝 --report | PASS |
+| R10 | 回归：无 --report 的运行不受影响 | PASS |
+
+实测 **FR-33：10/10 通过**。单元测试覆盖：JSON 结构（含/无 metrics 的 null 语义）、CSV 扁平行（23 列表头 + 空列）、MetricsCollector 累计与 PSNR 上限钳制、ref 尺寸不符的明确报错。
+
 ## 环境说明与限制
 
 - 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。（2026-11-26 更新：安装 ffmpeg 时顺带升级 mesa 后 llvmpipe Vulkan 可用，WebGPU 后端恢复可用，`probe` 现报告 `[available]`；backend_matrix 已改为动态探测两种环境形态。）

@@ -15,6 +15,8 @@ fn usage() -> String {
     #|          (mutually exclusive) [--pix-fmt yuv420p|yuv422p|yuv444p]
     #|          audio track (FR-32): [--audio <file>] muxes an audio input
     #|          (re-encoded to AAC, -shortest keeps audio/video in sync)
+    #|          quality report (FR-33): [--report report.json|report.csv]
+    #|          writes config + timing (+ PSNR metrics with [--ref-dir dir])
     #|          [--engine auto|cuda|webgpu|cpu]
     #|          FR-24 backend selection: auto tries cuda -> webgpu -> cpu;
     #|          an unavailable backend falls back with a "fallback:" log
@@ -1068,6 +1070,27 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       }
   }
   let mut encoder : @codec.FfmpegEncoder? = None
+  // FR-33: quality report bookkeeping
+  let report_path = match flag_value(args, "--report") {
+    Some(v) => v
+    None => ""
+  }
+  let ref_dir_opt = match flag_value(args, "--ref-dir") {
+    Some(rd) => {
+      if report_path == "" {
+        raise Failure::Failure("--ref-dir requires --report (FR-33)")
+      }
+      if !@fs.path_exists(rd) {
+        raise Failure::Failure("reference directory not found: \{rd}")
+      }
+      Some(rd)
+    }
+    None => None
+  }
+  let collector = MetricsCollector::create()
+  let mut total_ms_acc = 0UL
+  let mut min_ms = 0UL
+  let mut max_ms = 0UL
   let started = @env.now()
   let mut done = 0
   let mut skipped = 0
@@ -1154,8 +1177,26 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
           )
         }
     }
+    // FR-33: compute PSNR against the reference frames when provided
+    match ref_dir_opt {
+      Some(rd) =>
+        for oi in 0..<group.length() {
+          let rname = "out_" + zero_pad(group[oi], 6) + ".ppm"
+          let ref_img = @core.parse_ppm(@fs.read_file(rd + "/" + rname))
+          collector.compare(outputs[oi], ref_img, rname)
+        }
+      None => ()
+    }
     let frame_ms = @env.now() - group_started
+    let per_frame_ms = frame_ms / group.length().to_uint64()
     done = done + group.length()
+    total_ms_acc = total_ms_acc + frame_ms
+    if done == group.length() || per_frame_ms < min_ms {
+      min_ms = per_frame_ms
+    }
+    if per_frame_ms > max_ms {
+      max_ms = per_frame_ms
+    }
     let sink_txt = match video_out {
       Some(v) => v
       None => "ppm"
@@ -1186,6 +1227,31 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   println(
     "summary : \{count} frames | total \{elapsed} ms | out \{out_txt}\{skip_txt}",
   )
+  // FR-33: quality report (JSON/CSV)
+  if report_path != "" {
+    let timing = ReportTiming::{
+      total_ms: total_ms_acc,
+      frames: done,
+      avg_ms: if done > 0 { total_ms_acc / done.to_uint64() } else { 0UL },
+      min_ms,
+      max_ms,
+      fps: if elapsed > 0UL {
+        done.to_double() * 1000.0 / elapsed.to_double()
+      } else {
+        0.0
+      },
+    }
+    let report = QualityReport::{
+      cfg,
+      codec: @codec.Codec::parse(codec_flag).label(),
+      video_fps,
+      is_video: true,
+      timing,
+      metrics: collector.metrics(),
+    }
+    write_report(report_path, report)
+    println("report  : \{report_path} (\{collector.describe()})")
+  }
   processor.release()
 }
 
@@ -1193,6 +1259,12 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
 fn run_upscale(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in")
   let output = required_flag(args, "--out")
+  if (flag_value(args, "--report") is Some(_)) ||
+    (flag_value(args, "--ref-dir") is Some(_)) {
+    raise Failure::Failure(
+      "--report/--ref-dir apply to sequence runs (--in-dir/--in-raw); single-frame --out writes a PPM image",
+    )
+  }
   if @codec.is_video_output(output) {
     raise Failure::Failure(
       "video output (\{output}) requires a sequence run (--in-dir or --in-raw); single-frame --out writes a PPM image",
@@ -1382,6 +1454,24 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       }
   }
   let mut encoder : @codec.FfmpegEncoder? = None
+  // FR-33: quality report bookkeeping
+  let report_path = match flag_value(args, "--report") {
+    Some(v) => v
+    None => ""
+  }
+  let ref_dir_opt = match flag_value(args, "--ref-dir") {
+    Some(rd) => {
+      if report_path == "" {
+        raise Failure::Failure("--ref-dir requires --report (FR-33)")
+      }
+      if !@fs.path_exists(rd) {
+        raise Failure::Failure("reference directory not found: \{rd}")
+      }
+      Some(rd)
+    }
+    None => None
+  }
+  let collector = MetricsCollector::create()
   let started = @env.now()
   let mut done = 0
   let mut skipped = 0
@@ -1457,6 +1547,18 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
           )
         }
       }
+      // FR-33: compute PSNR against the reference frames when provided
+      match ref_dir_opt {
+        Some(rd) => {
+          let rname = rd + "/" + gname
+          collector.compare(
+            result,
+            @core.parse_ppm(@fs.read_file(rname)),
+            gname,
+          )
+        }
+        None => ()
+      }
       let frame_ms = @env.now() - group_started
       done = done + 1
       total_ms = total_ms + frame_ms
@@ -1501,6 +1603,27 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       )
     }
     _ => ()
+  }
+  // FR-33: quality report (JSON/CSV)
+  if report_path != "" {
+    let timing = ReportTiming::{
+      total_ms,
+      frames: done,
+      avg_ms: avg_total,
+      min_ms,
+      max_ms,
+      fps,
+    }
+    let report = QualityReport::{
+      cfg,
+      codec: @codec.Codec::parse(codec_flag).label(),
+      video_fps,
+      is_video: video_out is Some(_),
+      timing,
+      metrics: collector.metrics(),
+    }
+    write_report(report_path, report)
+    println("report  : \{report_path} (\{collector.describe()})")
   }
   processor.release()
 }
