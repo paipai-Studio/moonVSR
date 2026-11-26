@@ -845,13 +845,56 @@ main.exe infer --in in.ppm --out out.ppm --model sample_unsharp@1 --registry mod
 
 实测 **FR-23：12/12 通过**。单元测试覆盖：SHA-256 FIPS 标准向量（空串/"abc"/"a"）、内容敏感性与确定性、注册表注册/解析/校验生命周期（篡改检出、未知引用、幂等重注册、冲突拒绝、verify 标志位）、CLI 端到端（注册/列表/引用推理 + 篡改检出）。
 
-## 环境说明与限制
+### 后端选择与自动回退（FR-24）
+
+`--engine` 支持 `auto|cuda|webgpu|cpu` 四个后端选项，回退链为 **cuda → webgpu → cpu**（`src/core/cpu_upscaler.mbt` 新增纯 CPU 参考后端，与 CUDA/WebGPU 语义对齐：Lanczos3 放大 → 边缘感知锐化 → 因果时序窗口融合（FR-11）→ ROI 外双线性补底（FR-14），历史帧管理与权重调度同 GPU/CUDA）。
+
+- **回退行为可预期**：请求的后端不可用时按链自动回退；`auto` 逐级尝试整条链，显式指定（如 `--engine webgpu`）只尝试该后端、失败直接落到 cpu（跳过它之前的后端）；显式指定不再硬失败（FR-24 之前 `--engine cuda` 不可用会直接报错退出）。
+- **日志有记录**：每次跳过的后端都打印一行 `fallback: <backend> unavailable (<原因>), falling back to <下一后端>`，最终选中的后端由 `device  : ...` 行记录（cpu 后端为 `device  : cpu / moonvsr cpu reference (lanczos3)`）。
+- **probe 优雅报告**：`probe` 命令对三个后端各打印一行状态，不可用后端原位报告原因而不是中断探测；cpu 恒可用。
+- **结果语义一致**：cpu 参考后端与 CUDA 的输出像素级一致（实测 max_diff=1，同 cuda_wbtest 容差 ≤3），回退不会静默改变结果语义。
+
+CLI 用法：
+
+```bash
+# 查看三个后端的可用状态（不可用原位报告原因）
+main.exe probe
+# 显式指定后端；GPU 不可用时自动回退到 cpu 并打印 fallback 日志
+main.exe upscale --in in.ppm --out out.ppm --engine cuda
+main.exe upscale --in in.ppm --out out.ppm --engine webgpu
+main.exe upscale --in in.ppm --out out.ppm --engine cpu
+# auto 按链选择（本机：cuda 可用 → 直接选 cuda，无 fallback 行）
+main.exe upscale --in in.ppm --out out.ppm --engine auto
+```
+
+```
+fallback: webgpu unavailable (WgpuError.WgpuRequestAdapterFailed), falling back to cpu
+device  : cpu / moonvsr cpu reference (lanczos3)
+output  : out.ppm (32x24) in 2 ms
+```
+
+验收脚本 `tools/backend_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| B01 | probe 报告 cuda/webgpu/cpu 三行状态（不可用优雅报告） | PASS |
+| B02 | 显式 cuda：device 行记录 cuda | PASS |
+| B03 | 显式 webgpu（本机不可用）→ fallback 日志 + 回退 cpu 成功 | PASS |
+| B04 | 显式 cpu：device 行记录 cpu | PASS |
+| B05 | auto 本机选 cuda，无 fallback 行 | PASS |
+| B06 | 隔离环境 auto：cuda+webgpu 均不可用 → 完整回退链日志 → cpu 成功 | PASS |
+| B07 | 隔离环境显式 webgpu → fallback 日志 → cpu 成功 | PASS |
+| B08 | cpu 与 cuda 输出像素一致（max_diff=1 ≤ 3） | PASS |
+| B09 | 序列模式（temporal on）cpu 后端端到端 | PASS |
+| B10 | cpu 后端 ROI 模式尺寸不变（32x24） | PASS |
+| B11 | 非法 engine 明确拒绝（available: auto, cuda, webgpu, cpu） | PASS |
+| B12 | 回归：默认（无 --engine）运行正常 | PASS |
+
+实测 **FR-24：12/12 通过**。单元测试覆盖：cpu 后端与参考管线一致性、ROI 内与全帧一致 + ROI 外双线性差异、时序窗口融合与 reset、参数校验（scale/window/tile/roi）、分辨率变化重置历史、describe 标识、CLI 端到端（--engine cpu、create_processor(cpu) 分支、engine 名解析）。
 
 ## 环境说明与限制
 
-## 环境说明与限制
-
-- 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），所以 WebGPU 后端只能回退 `llvmpipe`；CUDA 路径可正常访问 GPU，是当前默认后端。
+- 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。
 - 输入为 PPM 序列，视频封装/解码由 ffmpeg 承担。
 - 时序融合未使用运动估计/光流，依赖邻域钳制抑制拖影。
 - 可扩展方向：批量帧/异步流水重叠 H2D-D2H、FP16 计算、把锐化与时序合并进垂直 pass、接入 ESPCN/FSRCNN 权重做 CNN 推理。

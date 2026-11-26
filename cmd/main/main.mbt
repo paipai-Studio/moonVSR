@@ -4,12 +4,16 @@ fn usage() -> String {
     #|moonVSR - GPU video super-resolution powered by MoonBit + WebGPU compute
     #|
     #|commands:
-    #|  probe                                   print CUDA / WebGPU device status
+    #|  probe                                   print CUDA / WebGPU / CPU device status
     #|  upscale --in <in.ppm> --out <out.ppm>   super-resolve a single PPM frame
     #|  upscale --in-dir <dir> --out-dir <dir>  process a numbered PPM frame sequence
     #|          [--scale 2] [--sharpen 0.6] [--temporal 0.2] [--window 3] [--quiet]
-    #|          [--engine auto|cuda|webgpu]   --window: 1/3/5/7 (causal temporal window;
-    #|          sequence heads shrink the window when history is short)
+    #|          [--engine auto|cuda|webgpu|cpu]
+    #|          FR-24 backend selection: auto tries cuda -> webgpu -> cpu;
+    #|          an unavailable backend falls back with a "fallback:" log
+    #|          line, cpu is always available (--window: 1/3/5/7 causal
+    #|          temporal window; sequence heads shrink the window when
+    #|          history is short)
     #|  upscale --in-raw <frames> --raw-format <fmt> --width W --height H --out-dir <dir>
     #|          <fmt>: rgb24|bgr24|rgba|bgra|yuv420p|yuv422p|yuv444p|nv12
     #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
@@ -357,10 +361,12 @@ fn parse_model_name(name : String) -> String raise {
 
 ///|
 fn parse_engine_name(name : String) -> String raise {
-  if name == "auto" || name == "cuda" || name == "webgpu" {
+  if name == "auto" || name == "cuda" || name == "webgpu" || name == "cpu" {
     name
   } else {
-    raise Failure::Failure("unknown engine: \{name} (available: auto, cuda, webgpu)")
+    raise Failure::Failure(
+      "unknown engine: \{name} (available: auto, cuda, webgpu, cpu)",
+    )
   }
 }
 
@@ -647,6 +653,7 @@ fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
 enum Processor {
   Cuda(@cuda.CudaUpscaler)
   WebGpu(@gpu.GpuUpscaler)
+  Cpu(@core.CpuUpscaler)
 }
 
 ///|
@@ -667,6 +674,16 @@ fn Processor::process(
         options.roi,
       )
     WebGpu(upscaler) => upscaler.process(image, options)
+    Cpu(upscaler) =>
+      upscaler.process(
+        image,
+        options.scale,
+        options.sharpen,
+        options.temporal,
+        options.window,
+        options.tile,
+        options.roi,
+      )
   }
 }
 
@@ -675,6 +692,7 @@ fn Processor::reset_temporal(self : Processor) -> Unit {
   match self {
     Cuda(upscaler) => upscaler.reset_temporal()
     WebGpu(upscaler) => upscaler.reset_temporal()
+    Cpu(upscaler) => upscaler.reset_temporal()
   }
 }
 
@@ -683,28 +701,46 @@ fn Processor::release(self : Processor) -> Unit {
   match self {
     Cuda(upscaler) => upscaler.release()
     WebGpu(upscaler) => upscaler.release()
+    Cpu(upscaler) => upscaler.release()
   }
 }
 
 ///|
+/// FR-24: backend selection with explicit fallback. The requested engine is
+/// tried first; when a backend is unavailable the next one in the chain
+/// (cuda -> webgpu -> cpu) takes over and every skipped step is logged with
+/// a "fallback:" line so the behavior stays predictable. cpu never fails.
 fn create_processor(engine : String) -> Processor raise {
   if engine == "cuda" || engine == "auto" {
     if @cuda.CudaUpscaler::available() {
       let upscaler = @cuda.CudaUpscaler::create()
       println("device  : " + upscaler.describe())
       return Cuda(upscaler)
-    } else if engine == "cuda" {
-      raise Failure::Failure(
-        "CUDA is not usable: " + @cuda.CudaUpscaler::last_error(),
-      )
     }
+    println(
+      "fallback: cuda unavailable (\{@cuda.CudaUpscaler::last_error()}), falling back to webgpu",
+    )
   }
   if engine == "webgpu" || engine == "auto" {
-    let ctx = @gpu.GpuContext::create()
-    println("device  : " + ctx.describe())
-    return WebGpu(@gpu.GpuUpscaler::create(ctx))
+    let webgpu : Processor? = try {
+      let ctx = @gpu.GpuContext::create()
+      let upscaler = @gpu.GpuUpscaler::create(ctx)
+      println("device  : " + ctx.describe())
+      Some(WebGpu(upscaler))
+    } catch {
+      e => {
+        println("fallback: webgpu unavailable (\{e}), falling back to cpu")
+        None
+      }
+    }
+    match webgpu {
+      Some(p) => return p
+      None => ()
+    }
   }
-  raise Failure::Failure("unknown engine: " + engine)
+  let upscaler = @core.CpuUpscaler::create()
+  println("device  : " + upscaler.describe())
+  Cpu(upscaler)
 }
 
 ///|
@@ -733,6 +769,8 @@ fn run_quality() -> Unit {
 }
 
 ///|
+/// FR-24: reports the status of every backend (cuda / webgpu / cpu);
+/// unavailable backends are reported in place instead of aborting the probe.
 fn run_probe() -> Unit raise {
   if @cuda.CudaUpscaler::available() {
     let cuda = @cuda.CudaUpscaler::create()
@@ -740,9 +778,18 @@ fn run_probe() -> Unit raise {
   } else {
     println("cuda    : unavailable (" + @cuda.CudaUpscaler::last_error() + ")")
   }
-  let ctx = @gpu.GpuContext::create()
-  println("webgpu  : " + ctx.describe())
-  ctx.release()
+  let webgpu : String = try {
+    let ctx = @gpu.GpuContext::create()
+    let text = ctx.describe() + "  [available]"
+    ctx.release()
+    text
+  } catch {
+    e => "unavailable (\{e})"
+  }
+  println("webgpu  : " + webgpu)
+  println(
+    "cpu     : " + @core.CpuUpscaler::create().describe() + "  [available]",
+  )
 }
 
 ///|

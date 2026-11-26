@@ -737,3 +737,50 @@ test "infer via registry detects tampered model file (FR-23)" {
   }
   inspect(failed, content="true")
 }
+
+///|
+test "upscale --engine cpu end to end (FR-24)" {
+  let dir = "/tmp/vsr_moonvsr_fr24"
+  let _ = try {
+    @fs.create_dir(dir)
+    true
+  } catch {
+    _ => true
+  }
+  let inp = dir + "/in.ppm"
+  let outp = dir + "/out.ppm"
+  @fs.write_bytes_to_file(inp, infer_test_ppm(6, 4))
+  run_upscale([
+    "moonvsr", "upscale", "--in", inp, "--out", outp, "--engine", "cpu",
+    "--sharpen", "0.4",
+  ])
+  let payload = match read_output_bytes(outp) {
+    Some(b) => b
+    None => Bytes::make(0, b'\x00')
+  }
+  inspect(ppm_plausible(payload, 12, 8), content="true")
+}
+
+///|
+test "create_processor(cpu) returns the cpu backend (FR-24)" {
+  let p = create_processor("cpu")
+  match p {
+    Cpu(_) => println("")
+    _ => fail("create_processor(cpu) did not return the cpu backend")
+  }
+  p.reset_temporal()
+  p.release()
+}
+
+///|
+test "engine name parsing accepts cpu and rejects others (FR-24)" {
+  inspect(parse_engine_name("cpu"), content="cpu")
+  inspect(parse_engine_name("auto"), content="auto")
+  let rejected = try {
+    ignore(parse_engine_name("gpu"))
+    false
+  } catch {
+    msg => "\{msg}".contains("unknown engine: gpu")
+  }
+  inspect(rejected, content="true")
+}
