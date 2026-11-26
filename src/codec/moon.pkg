@@ -1,0 +1,11 @@
+import {
+  "moonvsr/src/core",
+  "moonbitlang/core/encoding/utf8",
+}
+
+options(
+  "native-stub": [ "ffmpeg_encoder.c" ],
+  targets: {
+    "encoder.mbt": [ "native" ],
+  },
+)

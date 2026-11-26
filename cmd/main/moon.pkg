@@ -4,6 +4,7 @@ import {
   "moonvsr/src/onnx",
   "moonvsr/src/cuda",
   "moonvsr/src/gpu",
+  "moonvsr/src/codec",
   "moonbitlang/x/fs",
   "moonbitlang/core/env",
   "moonbitlang/core/encoding/utf8",

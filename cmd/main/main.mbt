@@ -8,6 +8,9 @@ fn usage() -> String {
     #|  upscale --in <in.ppm> --out <out.ppm>   super-resolve a single PPM frame
     #|  upscale --in-dir <dir> --out-dir <dir>  process a numbered PPM frame sequence
     #|          [--scale 2] [--sharpen 0.6] [--temporal 0.2] [--window 3] [--quiet]
+    #|          --out <video.mp4|video.mkv> encodes the sequence instead (FR-30):
+    #|          [--codec h264|h265] (default h264) [--fps 24]; yuv420p output,
+    #|          MP4 gets +faststart; --resume and --batch stay frame-output-only
     #|          [--engine auto|cuda|webgpu|cpu]
     #|          FR-24 backend selection: auto tries cuda -> webgpu -> cpu;
     #|          an unavailable backend falls back with a "fallback:" log
@@ -913,7 +916,20 @@ fn save_config_if_requested(cfg : PipelineConfig, args : Array[String]) -> Unit 
 ///|
 fn run_upscale_raw(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in-raw")
-  let output_dir = required_flag(args, "--out-dir")
+  // FR-30: --out with an .mp4/.mkv extension encodes the sequence into a
+  // video (mutually exclusive with --out-dir frame output).
+  let video_out = match flag_value(args, "--out") {
+    Some(v) if @codec.is_video_output(v) => Some(v)
+    Some(v) =>
+      raise Failure::Failure(
+        "sequence --out expects an .mp4/.mkv video path (FR-30), got \{v}; use --out-dir for frame output",
+      )
+    None => None
+  }
+  let output_dir = match video_out {
+    Some(_) => ""
+    None => required_flag(args, "--out-dir")
+  }
   let raw_name = required_flag(args, "--raw-format")
   let raw = @core.RawFormat::from_name(raw_name)
   let width = int_flag(args, "--width", 0)
@@ -942,8 +958,10 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   )
   println("raw     : \{raw_name} / matrix=\{matrix_name} / range=\{range_name}")
   println(cfg.summary())
-  if !@fs.path_exists(output_dir) {
-    @fs.create_dir(output_dir)
+  if video_out is None {
+    if !@fs.path_exists(output_dir) {
+      @fs.create_dir(output_dir)
+    }
   }
   let processor = create_processor(cfg.engine)
   save_config_if_requested(cfg, args)
@@ -958,7 +976,17 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   println("batch   : " + processor.batch_status(options, cfg.batch))
   // FR-17 checkpoint resume for raw sequences (expected output size is known
   // from --width/--height x scale; output names are out_XXXXXX.ppm).
-  let resume_on = has_flag(args, "--resume")
+  let resume_on = match video_out {
+    Some(_) =>
+      if has_flag(args, "--resume") {
+        raise Failure::Failure(
+          "--resume is not supported with video output (FR-30); use --out-dir frame output for resumable runs",
+        )
+      } else {
+        false
+      }
+    None => has_flag(args, "--resume")
+  }
   let raw_names : Array[String] = []
   for i in 0..<count {
     raw_names.push("out_" + zero_pad(i, 6) + ".ppm")
@@ -989,6 +1017,12 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     }
   }
   let need_warmup = resume_on && cfg.temporal > 0.0 && planned_skip > 0
+  let codec_flag = match flag_value(args, "--codec") {
+    Some(v) => v
+    None => "h264"
+  }
+  let video_fps = int_flag(args, "--fps", 24)
+  let mut encoder : @codec.FfmpegEncoder? = None
   let started = @env.now()
   let mut done = 0
   let mut skipped = 0
@@ -1044,27 +1078,66 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       )
     }
     let outputs = processor.process_frames(inputs, options, cfg.batch)
-    for oi in 0..<group.length() {
-      let result = outputs[oi]
-      let ppm = @core.encode_ppm(result)
-      @fs.write_bytes_to_file(
-        output_dir + "/out_" + zero_pad(group[oi], 6) + ".ppm",
-        Bytes::from_array(ppm[:]),
-      )
+    // FR-30: video output streams frames into ffmpeg; frame output keeps PPM
+    match video_out {
+      Some(v) =>
+        for oi in 0..<group.length() {
+          match encoder {
+            Some(e) => e.write_frame(outputs[oi])
+            None => {
+              let e = @codec.FfmpegEncoder::start(
+                v,
+                @codec.Codec::parse(codec_flag),
+                video_fps,
+                outputs[oi].width,
+                outputs[oi].height,
+              )
+              e.write_frame(outputs[oi])
+              encoder = Some(e)
+            }
+          }
+        }
+      None =>
+        for oi in 0..<group.length() {
+          let result = outputs[oi]
+          let ppm = @core.encode_ppm(result)
+          @fs.write_bytes_to_file(
+            output_dir + "/out_" + zero_pad(group[oi], 6) + ".ppm",
+            Bytes::from_array(ppm[:]),
+          )
+        }
     }
     let frame_ms = @env.now() - group_started
     done = done + group.length()
-    println("frame \{done}/\{count} | \{frame_ms} ms | raw -> ppm")
+    let sink_txt = match video_out {
+      Some(v) => v
+      None => "ppm"
+    }
+    println("frame \{done}/\{count} | \{frame_ms} ms | raw -> \{sink_txt}")
     idx = g
   }
   let elapsed = @env.now() - started
+  match (video_out, encoder) {
+    (Some(v), Some(e)) => {
+      let frames_done = e.finish()
+      let codec_label = @codec.Codec::parse(codec_flag).label()
+      println(
+        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames)",
+      )
+    }
+    _ => ()
+  }
   let skip_txt = if skipped > 0 {
     " | \{skipped} skipped"
   } else {
     ""
   }
+  let out_txt = match video_out {
+    Some(v) => v
+    None => output_dir
+  }
   println(
-    "summary : \{count} frames | total \{elapsed} ms | out \{output_dir}\{skip_txt}",
+    "summary : \{count} frames | total \{elapsed} ms | out \{out_txt}\{skip_txt}",
   )
   processor.release()
 }
@@ -1073,6 +1146,11 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
 fn run_upscale(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in")
   let output = required_flag(args, "--out")
+  if @codec.is_video_output(output) {
+    raise Failure::Failure(
+      "video output (\{output}) requires a sequence run (--in-dir or --in-raw); single-frame --out writes a PPM image",
+    )
+  }
   let cfg = resolve_config(args, 0.0)
   let image = @core.parse_ppm(@fs.read_file(input))
   if cfg.window != 1 {
@@ -1124,7 +1202,20 @@ fn run_upscale(args : Array[String]) -> Unit raise {
 ///|
 fn run_upscale_dir(args : Array[String]) -> Unit raise {
   let input_dir = required_flag(args, "--in-dir")
-  let output_dir = required_flag(args, "--out-dir")
+  // FR-30: --out with an .mp4/.mkv extension encodes the sequence into a
+  // video (mutually exclusive with --out-dir frame output).
+  let video_out = match flag_value(args, "--out") {
+    Some(v) if @codec.is_video_output(v) => Some(v)
+    Some(v) =>
+      raise Failure::Failure(
+        "sequence --out expects an .mp4/.mkv video path (FR-30), got \{v}; use --out-dir for frame output",
+      )
+    None => None
+  }
+  let output_dir = match video_out {
+    Some(_) => ""
+    None => required_flag(args, "--out-dir")
+  }
   let cfg = resolve_config(args, 0.2)
   let files : Array[String] = []
   for name in @fs.read_dir(input_dir) {
@@ -1136,8 +1227,10 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   println("frames  : \{files.length()} PPM files from \{input_dir}")
   let processor = create_processor(cfg.engine)
   save_config_if_requested(cfg, args)
-  if !@fs.path_exists(output_dir) {
-    @fs.create_dir(output_dir)
+  if video_out is None {
+    if !@fs.path_exists(output_dir) {
+      @fs.create_dir(output_dir)
+    }
   }
   let options = @gpu.UpscaleOptions::new(
     scale=cfg.scale,
@@ -1156,7 +1249,17 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   let total = files.length()
   // FR-17 checkpoint resume: the expected output size comes from the first
   // input frame (output = whole frame scaled; ROI keeps full-frame output).
-  let resume_on = has_flag(args, "--resume")
+  let resume_on = match video_out {
+    Some(_) =>
+      if has_flag(args, "--resume") {
+        raise Failure::Failure(
+          "--resume is not supported with video output (FR-30); use --out-dir frame output for resumable runs",
+        )
+      } else {
+        false
+      }
+    None => has_flag(args, "--resume")
+  }
   let mut expect_w = 0
   let mut expect_h = 0
   if total > 0 {
@@ -1185,6 +1288,12 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     }
   }
   let need_warmup = resume_on && cfg.temporal > 0.0 && planned_skip > 0
+  let codec_flag = match flag_value(args, "--codec") {
+    Some(v) => v
+    None => "h264"
+  }
+  let video_fps = int_flag(args, "--fps", 24)
+  let mut encoder : @codec.FfmpegEncoder? = None
   let started = @env.now()
   let mut done = 0
   let mut skipped = 0
@@ -1233,11 +1342,31 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     for oi in 0..<group.length() {
       let gname = files[group[oi]]
       let result = outputs[oi]
-      let ppm = @core.encode_ppm(result)
-      @fs.write_bytes_to_file(
-        output_dir + "/" + gname,
-        Bytes::from_array(ppm[:]),
-      )
+      // FR-30: video output streams into ffmpeg; frame output keeps PPM
+      match video_out {
+        Some(v) =>
+          match encoder {
+            Some(e) => e.write_frame(result)
+            None => {
+              let e = @codec.FfmpegEncoder::start(
+                v,
+                @codec.Codec::parse(codec_flag),
+                video_fps,
+                result.width,
+                result.height,
+              )
+              e.write_frame(result)
+              encoder = Some(e)
+            }
+          }
+        None => {
+          let ppm = @core.encode_ppm(result)
+          @fs.write_bytes_to_file(
+            output_dir + "/" + gname,
+            Bytes::from_array(ppm[:]),
+          )
+        }
+      }
       let frame_ms = @env.now() - group_started
       done = done + 1
       total_ms = total_ms + frame_ms
@@ -1273,6 +1402,16 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   println(
     "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{cfg.scale}\{skip_txt}",
   )
+  match (video_out, encoder) {
+    (Some(v), Some(e)) => {
+      let frames_done = e.finish()
+      let codec_label = @codec.Codec::parse(codec_flag).label()
+      println(
+        "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames)",
+      )
+    }
+    _ => ()
+  }
   processor.release()
 }
 

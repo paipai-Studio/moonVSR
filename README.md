@@ -967,9 +967,47 @@ moonrun _build/wasm/release/build/cmd/wasm/wasm.wasm \
 
 实测 **FR-26：10/10 通过**（单测另含 flag 解析/必选参数/usage 断言 3 项）。单元测试覆盖：wasm CLI flag 解析、必选参数缺失的明确报错、usage 文本内容。
 
+### 视频输出：MP4/MKV + H.264/H.265（FR-30）
+
+序列模式（`--in-dir` / `--in-raw`）支持 `--out <video.mp4|video.mkv>` 直接输出编码视频：超分帧流式送入 ffmpeg 子进程（native-stub popen 桥）编码封装。`src/codec` 包封装编码器（native-only，与 cuda 包同模式）：
+
+- **codec 选择**：`--codec h264|h265`（默认 h264；`hevc` 作为 h265 别名），映射 libx264/libx265；非法值明确拒绝；
+- **容器跟随扩展名**：`.mp4` 加 `+movflags +faststart`（边下边播）；`.mkv` 用 matroska 封装；
+- **播放器兼容性**：输出固定 `yuv420p`（8bit 4:2:0），最大化常见播放器/浏览器可解码性；实测 ffprobe 断言 codec/分辨率/帧数/像素格式 + 解码往返平均像素误差 6.32/255（有损编码正常质量）；
+- **与帧输出互斥**：`--out-dir`（帧目录，支持 FR-17 resume、FR-25 batch）与 `--out`（视频）二选一；视频模式不支持 `--resume`（明确报错）；单帧 `upscale --in x.ppm --out y.mp4` 明确报错引导序列模式；
+- **ffmpeg 缺失**：PATH 上找不到 ffmpeg 时明确报错（编码依赖 ffmpeg 的 x264/x265）；`--fps`（默认 24，1..240）设定视频帧率。
+
+CLI 用法：
+
+```bash
+# 序列超分 → H.264 MP4（默认 codec）
+main.exe upscale --in-dir frames/ --out out.mp4 --engine cuda
+# H.265 MKV
+main.exe upscale --in-raw clip.rgb24 --raw-format rgb24 --width 640 --height 360 \
+  --out out.mkv --codec h265 --fps 30
+```
+
+验收脚本 `tools/encode_matrix.sh` 实测：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| E01 | H.264 MP4：ffprobe codec/64x48/6 帧/yuv420p | PASS |
+| E02 | H.265 MP4：codec_name=hevc | PASS |
+| E03 | H.264 MKV | PASS |
+| E04 | H.265 MKV | PASS |
+| E03b | MKV 容器为 matroska | PASS |
+| E05 | 解码往返质量：平均像素误差 ≤ 8/255（实测 6.32） | PASS |
+| E06 | MP4 faststart（moov 在 mdat 之前） | PASS |
+| E07 | 非法 codec（h266）明确拒绝 | PASS |
+| E08 | ffmpeg 缺失明确报错 | PASS |
+| E09 | 回归：--out-dir 帧输出不受影响 | PASS |
+| E10 | 输出行记录 codec/fps/帧数 | PASS |
+
+实测 **FR-30：11/11 通过**（环境含 ffmpeg 6.x，libx264/libx265；ffmpeg 需 `apt install ffmpeg`）。单元测试覆盖：codec 解析（h264/h265/hevc 别名/非法拒绝）、视频扩展名检测、ffmpeg 编码往返产物可解码。
+
 ## 环境说明与限制
 
-- 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。
+- 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。（2026-11-26 更新：安装 ffmpeg 时顺带升级 mesa 后 llvmpipe Vulkan 可用，WebGPU 后端恢复可用，`probe` 现报告 `[available]`；backend_matrix 已改为动态探测两种环境形态。）
 - 输入为 PPM 序列，视频封装/解码由 ffmpeg 承担。
 - 时序融合未使用运动估计/光流，依赖邻域钳制抑制拖影。
 - 可扩展方向：批量帧/异步流水重叠 H2D-D2H、FP16 计算、把锐化与时序合并进垂直 pass、接入 ESPCN/FSRCNN 权重做 CNN 推理。

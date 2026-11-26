@@ -854,3 +854,49 @@ test "process_frames on cpu engine matches per-frame loop (FR-25)" {
   }
   processor.release()
 }
+
+///|
+test "codec parse accepts h264/h265 and rejects others (FR-30)" {
+  inspect(@codec.Codec::parse("h264").label(), content="h264")
+  inspect(@codec.Codec::parse("h265").label(), content="h265")
+  inspect(@codec.Codec::parse("hevc").label(), content="h265")
+  let rejected = try {
+    ignore(@codec.Codec::parse("h266"))
+    false
+  } catch {
+    msg => "\{msg}".contains("unknown codec: h266")
+  }
+  inspect(rejected, content="true")
+}
+
+///|
+test "video output detection by extension (FR-30)" {
+  inspect(@codec.is_video_output("out.mp4"), content="true")
+  inspect(@codec.is_video_output("out.mkv"), content="true")
+  inspect(@codec.is_video_output("out.ppm"), content="false")
+  inspect(@codec.is_video_output("out.mp4.tmp"), content="false")
+}
+
+///|
+test "ffmpeg encode roundtrip produces a decodable file (FR-30)" {
+  if @codec.FfmpegEncoder::available() {
+    let img = @core.Image::blank(16, 12)
+    for y in 0..<12 {
+      for x in 0..<16 {
+        img.set_rgb(x, y, x * 16, y * 21, 90)
+      }
+    }
+    let out = "/tmp/vsr30_wbtest.mp4"
+    let e = @codec.FfmpegEncoder::start(out, @codec.Codec::parse("h264"), 24, 16, 12)
+    e.write_frame(img)
+    let frames = e.finish()
+    inspect(frames, content="1")
+    let data = @fs.read_file(out)
+    // a minimal valid mp4 container is at least a few dozen bytes
+    inspect(data.length() > 100, content="true")
+  } else {
+    // ffmpeg is required for the FR-30 encode path; the matrix script
+    // covers the full encode assertions on machines that have it
+    inspect(true, content="true")
+  }
+}

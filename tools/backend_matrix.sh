@@ -129,11 +129,27 @@ run_engine_case() { # id engine expect_device [expect_fallback]
   fi
 }
 
+# dynamic webgpu availability (llvmpipe presence varies per environment)
+WEBGPU_OK=no
+"$BIN" probe 2>/dev/null | grep -q '^webgpu  : .*  \[available\]' && WEBGPU_OK=yes
+
 # B02: explicit cuda
 run_engine_case B02 "cuda" "cuda /"
 
-# B03: explicit webgpu -> graceful fallback (adapter unavailable in this env)
-run_engine_case B03 "webgpu" "cpu /" "webgpu unavailable (.*), falling back to cpu"
+# B03: explicit webgpu -> succeeds when an adapter exists (llvmpipe counts),
+# otherwise falls back to cpu with a logged fallback line
+if [ "$WEBGPU_OK" = "yes" ]; then
+  TOTAL=$((TOTAL + 1))
+  LOG="$WORK/log_B03.txt"
+  if "$BIN" upscale --in "$IN" --out "$WORK/b03.ppm" --engine webgpu > "$LOG" 2>&1 \
+      && grep -q '^device  : ' "$LOG" && ! grep -q '^device  : cpu /' "$LOG"; then
+    report_pass B03 "engine=webgpu" "PASS (device=$(grep '^device  :' "$LOG" | cut -d: -f2-))"
+  else
+    report_fail B03 "engine=webgpu" "FAIL ($(tail -1 "$LOG"))"
+  fi
+else
+  run_engine_case B03 "webgpu" "cpu /" "webgpu unavailable (.*), falling back to cpu"
+fi
 
 # B04: explicit cpu
 run_engine_case B04 "cpu" "cpu /"
@@ -148,12 +164,20 @@ else
   report_fail B05 "engine=auto picks cuda" "FAIL ($(tail -1 "$LOG"))"
 fi
 
-# B06/B07: isolated environment where cuda AND webgpu are unavailable ->
-# the full fallback chain must reach cpu and log every skipped backend
+# B06/B07: isolated environment with cuda unavailable. The fallback chain is
+# asserted dynamically: when webgpu (llvmpipe) is available in the isolated
+# env the chain stops at webgpu, otherwise it continues down to cpu; every
+# skipped backend is logged either way.
 ISO="$WORK/iso"
 mkdir -p "$ISO/bin"
 cp "$BIN" "$ISO/bin/main.exe"
 cp "$IN" "$ISO/in.ppm"
+ISO_WGPU=no
+(
+  cd "$ISO" \
+    && VSR_CUDA_LIB=/nonexistent/libvsr_cuda.so \
+       ./bin/main.exe probe 2>/dev/null | grep -q '^webgpu  : .*  \[available\]'
+) && ISO_WGPU=yes
 run_iso_case() { # id engine [expect_cuda_fallback]
   local id="$1" engine="$2" expect_cuda="${3:-no}"
   local log="$WORK/log_$id.txt"
@@ -170,11 +194,21 @@ run_iso_case() { # id engine [expect_cuda_fallback]
     report_fail "$id" "iso engine=$engine full chain" "FAIL (no cuda fallback line)"
     return
   fi
-  if grep -q "fallback: webgpu unavailable" "$log" \
-      && grep -q "device  : cpu / moonvsr cpu reference (lanczos3)" "$log"; then
-    report_pass "$id" "iso engine=$engine full chain" "PASS (webgpu->cpu logged)"
+  if [ "$ISO_WGPU" = "yes" ]; then
+    # webgpu takes over: the run succeeds on a non-cpu device
+    if grep -q '^device  : ' "$log" && ! grep -q '^device  : cpu /' "$log" \
+        && ! grep -q 'falling back to cpu' "$log"; then
+      report_pass "$id" "iso engine=$engine full chain" "PASS (cuda->webgpu logged)"
+    else
+      report_fail "$id" "iso engine=$engine full chain" "FAIL ($(tail -1 "$log"))"
+    fi
   else
-    report_fail "$id" "iso engine=$engine full chain" "FAIL ($(tail -1 "$log"))"
+    if grep -q "fallback: webgpu unavailable" "$log" \
+        && grep -q "device  : cpu / moonvsr cpu reference (lanczos3)" "$log"; then
+      report_pass "$id" "iso engine=$engine full chain" "PASS (webgpu->cpu logged)"
+    else
+      report_fail "$id" "iso engine=$engine full chain" "FAIL ($(tail -1 "$log"))"
+    fi
   fi
 }
 run_iso_case B06 "auto" "yes"
