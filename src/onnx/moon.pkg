@@ -1,6 +1,6 @@
 import {
-  "moonvsr/src/core",
-  "moonvsr/src/infer",
+  "IvanAXu/moonvsr/src/core",
+  "IvanAXu/moonvsr/src/infer",
   "moonbitlang/x/fs",
   "moonbitlang/core/encoding/utf8",
 }

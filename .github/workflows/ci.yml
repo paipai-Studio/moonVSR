@@ -69,7 +69,7 @@ jobs:
           # have neither a CUDA device nor a usable WebGPU adapter.
           for pkg in src/core src/codec src/api src/infer src/onnx cmd/main cmd/wasm; do
             echo "::group::moon test $pkg"
-            moon test --target native --package "moonvsr/$pkg"
+            moon test --target native --package "IvanAXu/moonvsr/$pkg"
             echo "::endgroup::"
           done
 

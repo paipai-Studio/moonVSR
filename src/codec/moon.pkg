@@ -1,5 +1,5 @@
 import {
-  "moonvsr/src/core",
+  "IvanAXu/moonvsr/src/core",
   "moonbitlang/x/fs",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",

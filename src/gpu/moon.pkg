@@ -1,5 +1,5 @@
 import {
-  "moonvsr/src/core",
+  "IvanAXu/moonvsr/src/core",
   "Milky2018/wgpu_mbt" @wgpu,
 }
 

@@ -1,8 +1,10 @@
-name = "moonvsr"
+name = "IvanAXu/moonvsr"
 
 version = "0.1.0"
 
 readme = "README.md"
+
+repository = "https://github.com/paipai-Studio/moonVSR"
 
 description = "GPU-accelerated video super-resolution with MoonBit + WebGPU compute shaders"
 
