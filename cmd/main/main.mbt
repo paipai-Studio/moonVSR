@@ -100,6 +100,8 @@ fn usage() -> String {
     #|
     #|video pipeline: tools/ffmpeg_vsr.sh <in.mp4> <out.mp4> <scale>
     #|
+    #|sdk (FR-54): embeddable MoonBit API in src/sdk; example: examples/sdk_upscale
+    #|
     #|examples:
     #|  moonbit-vsr probe
     #|  moonbit-vsr upscale --in in.ppm --out out.ppm --model default \

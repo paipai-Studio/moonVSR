@@ -1,0 +1,13 @@
+import {
+  "IvanAXu/moonvsr/src/core",
+  "IvanAXu/moonvsr/src/infer",
+  "IvanAXu/moonvsr/src/sdk",
+  "moonbitlang/core/env",
+  "moonbitlang/x/fs",
+}
+
+pkgtype(kind: "executable")
+
+options(
+  targets: { "main.mbt": [ "native" ] },
+)

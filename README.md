@@ -64,6 +64,9 @@ src/api/        可选本地 HTTP API（FR-53）
   job.mbt           作业请求解析、CLI 参数隔离、进度解析
   server.mbt        async HTTP 路由、作业队列/子进程/结果查询
   openapi.mbt       OpenAPI 3.0 文档
+src/sdk/        MoonBit SDK：Session + 单帧/文件/目录辅助（FR-54）
+  sdk.mbt           Session（open/upscale/upscale_checked/release）、upscale_frame/ppm/dir
+examples/sdk_upscale/  SDK 最小可运行示例（FR-54）
 cmd/api/        本地 HTTP API 可执行入口（moonbit-vsr-api）
 cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 按格式分发到适配器）
 cmd/wasm/       Wasm 精简管线入口（FR-26）
@@ -103,15 +106,16 @@ moon build --target native --release
 
 - 安装 MoonBit（优先复用 `~/.moon` 与 `.mooncakes` 缓存）与 Node.js 20（wgpu_mbt 预构建）；
 - `moon update` → `moon check --target native --no-mbti` → `moon build --target native`；
-- 运行与硬件无关的单元测试：`src/core`、`src/codec`、`src/api`、`src/infer`、`src/onnx`、`cmd/main`、`cmd/wasm`；CUDA/WebGPU 真机测试不在托管 runner 上运行；
+- 运行与硬件无关的单元测试：`src/core`、`src/codec`、`src/api`、`src/infer`、`src/onnx`、`src/sdk`、`cmd/main`、`cmd/wasm`；CUDA/WebGPU 真机测试不在托管 runner 上运行；
 - 构建 wasm 目标并执行 FR-26 验收（`tools/wasm_matrix.sh`，Node.js + `moonrun`），校验 wasm 产物与 native 输出逐字节一致；
 - 执行推理层验收 FR-20/21/22/23（`infer/onnx/precision/registry_matrix.sh`，纯 CPU 示例模型、零 GPU 依赖，合计约 2 秒）；
+- 执行 FR-54 SDK 验收（`tools/sdk_matrix.sh`，纯 CPU 示例模型，零 GPU/ffmpeg 依赖）；
 - 安装 ffmpeg 后执行 FR-12/30/31/32/33/40/41/42/50/51/52/53 验收脚本（FR-41 在无 libvmaf 时自动使用 stub；FR-30~33 的显式 `--engine cuda` 用例在 runner 上走 FR-24 回退路径，断言的输出属性与引擎无关）；
 - 失败时上传 `ci-diagnostics.txt`（git 状态、MoonBit/Node/ffmpeg 版本与 libvmaf 可用性、native/wasm 构建产物列表）。
 
 ## 用法
 
-所有示例使用仓库根目录的包装器 `./moonbit-vsr`：它优先执行 release 产物，缺失时回退 debug 产物，因此**无需**把 `main.exe` 加入 `PATH`，也不要在仓库根直接输入 `main.exe`（会 command not found）。需要指定其他产物时，设置 `MOONVSR_BIN=/path/to/main.exe` 即可。
+所有示例使用仓库根目录的包装器 `./moonbit-vsr`：它执行 release/debug 中较新的产物（时间相同优先 release），因此**无需**把 `main.exe` 加入 `PATH`，也不要在仓库根直接输入 `main.exe`（会 command not found）。需要指定其他产物时，设置 `MOONVSR_BIN=/path/to/main.exe` 即可。
 
 ```bash
 ./moonbit-vsr probe      # 查看 CUDA / WebGPU 设备状态
@@ -1363,7 +1367,7 @@ JSON 报告示例（节选）：
 
 统一入口为 `moonbit-vsr`（仓库根 `./moonbit-vsr`，转发到 native 构建产物）。`moonbit-vsr --help` 输出完整命令与参数说明，`--version` 输出版本。
 
-- **入口**：`./moonbit-vsr <command> ...`；构建 `moon build --target native --release` 后优先 release，缺失回退 debug；
+- **入口**：`./moonbit-vsr <command> ...`；包装器执行 release/debug 中较新的产物（避免陈旧 release 遮蔽新 debug），两者都缺失时提示先构建；
 - **输入 / 输出**：`--in` / `--in-dir` / `--in-raw`，`--out` / `--out-dir`；
 - **模型 / 倍率 / 配置**：`--model`、`--scale`、`--config` / `--config-out`；
 - **日志级别 / 格式**：`--log-level error|warn|info|debug`（默认 `info`）；`--log-format text|json`（默认 `text`，见 FR-52）；`--quiet` 仍可只抑制逐帧进度。`error` 抑制 config/summary/进度/设备等运行日志，`debug` 额外打印 `debug   :` 诊断；`probe/quality/models/infer` 的结果输出不受影响；
@@ -1497,6 +1501,44 @@ curl -sS http://127.0.0.1:8080/v1/jobs/<id>/output -o result.ppm
 | A17 | 超过 1 MiB 的请求体 413 | PASS |
 
 实测 **FR-53：17/17 通过**（本地 HTTP 服务、作业隔离、结果获取与 OpenAPI 文档）。单元测试覆盖：作业请求解析/字段校验、CLI 参数与输出目录隔离、FR-52 进度事件解析、job id 唯一性。
+
+### MoonBit SDK（FR-54）
+
+`src/sdk` 把推理核心包装成可直接 `import "IvanAXu/moonvsr/src/sdk"` 的库，便于在 MoonBit 项目里二次开发，而不必经过 CLI 或 HTTP API：
+
+```moonbit
+let session = @sdk.Session::open_fp32("models/sample_unsharp_v1.json")
+let upscaled = session.upscale(image)          // 同一 session 可连续处理多帧
+session.release()
+```
+
+- **Session**：`open(model_path, precision)` 按扩展名分发到 sample JSON（NHWC）或 ONNX（NCHW，加载时校验版本与 IO shape）；`upscale`、`upscale_checked(scale)`（输出尺寸与倍率不符时明确报错）、`describe`、幂等 `release`（重复释放安全，释放后调用明确报错）；
+- **便捷 API**：`upscale_frame(model, image, precision)`（一次性）、`upscale_ppm(model, in, out, precision)`（文件级）、`upscale_dir(model, in_dir, out_dir, precision)`（目录内 `.ppm` 排序处理，返回帧数，空目录明确报错）；
+- **精度**：沿用 FR-22 的 `@infer.Precision`（fp32/fp16/int8），从模型加载到执行生效；
+- **最小可运行示例**：`examples/sdk_upscale/`，支持单帧（`--in/--out`）与目录（`--in-dir/--out-dir`）两种模式，纯 PPM、零 GPU 依赖：
+
+```bash
+moon build --target native
+_build/native/release/build/examples/sdk_upscale/sdk_upscale.exe \
+  --model fixtures/models/sample_unsharp_v1.json \
+  --in frame.ppm --out out.ppm
+```
+
+验收脚本 `tools/sdk_matrix.sh`：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| S01 | 示例产物构建成功 | PASS |
+| S02 | 单帧 6×4 → 12×8，PPM 合法 | PASS |
+| S03 | `--scale` 匹配通过、不匹配明确报错 | PASS |
+| S04 | 目录 API：3 帧输入 → 3 帧输出（12×8） | PASS |
+| S05 | SDK 输出与 CLI `infer` 逐像素一致 | PASS（payload sha256 相同） |
+| S06 | ONNX（NCHW identity）经 SDK 可用 | PASS |
+| S07 | 非法 `--precision` 明确拒绝 | PASS |
+| S08 | 模型不存在明确失败 | PASS |
+| S09 | 缺参数打印 usage 并非零退出 | PASS |
+
+实测 **FR-54：9/9 通过**（纯 CPU 示例模型）。单元测试覆盖：Session 加载/推理/尺寸校验/幂等释放与释放后报错、一次性与文件/目录辅助 API、空目录与缺失模型错误路径。
 
 ## 环境说明与限制
 

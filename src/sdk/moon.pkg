@@ -1,0 +1,7 @@
+import {
+  "IvanAXu/moonvsr/src/core",
+  "IvanAXu/moonvsr/src/infer",
+  "IvanAXu/moonvsr/src/onnx",
+  "moonbitlang/core/ref",
+  "moonbitlang/x/fs",
+}
