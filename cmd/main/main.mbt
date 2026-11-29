@@ -91,9 +91,10 @@ fn usage() -> String {
     #|  --roi x,y,w,h          region of interest in source pixels (FR-14): only the
     #|                         ROI is super-resolved; the rest keeps its un-enhanced
     #|                         content (bilinear resample), boundary stays natural
-    #|  --config <file>        load key = value config (model, engine, scale, sharpen,
-    #|                         temporal, window, tile); explicit flags win
-    #|  --config-out <file>    save the effective pipeline config after the run
+    #|  --config <file>        load JSON (.json), YAML (.yaml/.yml) or legacy
+    #|                         key = value config; explicit CLI flags win
+    #|  --config-out <file>    save the effective pipeline config (format from
+    #|                         the .json/.yaml/.yml/.cfg extension)
     #|  every run prints "config : ..." summarizing the effective settings
     #|
     #|video pipeline: tools/ffmpeg_vsr.sh <in.mp4> <out.mp4> <scale>
@@ -485,8 +486,10 @@ fn parse_quality_name(name : String) -> String raise {
 /// temporal=0 unless --temporal is given explicitly; "on" keeps whatever the
 /// config/preset/flag layers provide.
 fn parse_antiflicker(name : String) -> String raise {
-  if name == "on" || name == "off" {
-    name
+  if name == "on" || name == "true" {
+    "on"
+  } else if name == "off" || name == "false" {
+    "off"
   } else {
     raise Failure::Failure(
       "unknown anti-flicker value: \{name} (available: on, off)",
@@ -535,7 +538,7 @@ fn resolve_config(
   match flag_value(args, "--config") {
     Some(path) => {
       let data = @fs.read_file(path)
-      for pair in parse_config_bytes(data) {
+      for pair in load_config_pairs(path, data) {
         let (key, value) = pair
         match key {
           "quality" => quality = parse_quality_name(value)
@@ -681,23 +684,7 @@ fn ascii_bytes(text : String) -> Bytes {
 
 ///|
 fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
-  let roi_txt = match cfg.roi {
-    Some((rx, ry, rw, rh)) => "\{rx},\{ry},\{rw},\{rh}"
-    None => "off"
-  }
-  let text = "# moonVSR pipeline config (FR-12)\n" +
-    "quality = \{cfg.quality}\n" +
-    "model = \{cfg.model}\n" +
-    "engine = \{cfg.engine}\n" +
-    "scale = \{cfg.scale}\n" +
-    "sharpen = \{cfg.sharpen}\n" +
-    "temporal = \{cfg.temporal}\n" +
-    "antiflicker = \{cfg.antiflicker}\n" +
-    "window = \{cfg.window}\n" +
-    "tile = \{cfg.tile}\n" +
-    "batch = \{cfg.batch}\n" +
-    "roi = \{roi_txt}\n"
-  @fs.write_bytes_to_file(path, ascii_bytes(text))
+  @fs.write_bytes_to_file(path, ascii_bytes(config_file_text(cfg, path)))
   log_info("config-out: \{path}")
 }
 

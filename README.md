@@ -475,7 +475,7 @@ main.exe upscale ... --config pipeline.cfg --config-out effective.cfg
 
 - **模型预设**：`--model default|fast`。`fast` 在用户未显式指定时强制 `sharpen=0`、`temporal=0`（纯重采样档）；显式传入的参数优先级最高。未知模型名明确报错。
 - **tile 分块**：`--tile 0|<32..2048>`（输出像素边长）。三个 GPU pass 全部区域化（finish 1px halo、垂直 pass ±3 源行 halo，采样保持全图坐标），中间缓冲按 tile 分配；**tiled 输出与 untiled 逐像素一致**（奇数尺寸/非整除边界同样成立）。tile 大于帧尺寸自动按整帧处理。
-- **配置可复现**：`--config <file>` 加载 `key = value` 格式（键：`model/engine/scale/sharpen/temporal/window/tile`，`#` 注释，未知键报错）；`--config-out <file>` 在设备解析后写出本次生效配置（含 resolved engine），可直接作为下次 `--config` 输入——同配置重跑输出逐像素一致（验收 C05）。
+- **配置可复现**：`--config <file>` 加载配置（键：`quality/model/engine/scale/sharpen/temporal/antiflicker/window/tile/batch/roi`，未知键报错）；FR-12 的旧式 `key = value` 保持兼容，JSON/YAML 格式见 FR-51；`--config-out <file>` 在设备解析后写出本次生效配置（含 resolved engine），可直接作为下次 `--config` 输入——同配置重跑输出逐像素一致（验收 C05）。
 - **配置摘要**：每个 run 打印 `config  :` 摘要行；ffmpeg_vsr.sh 同步透传 `--model/--tile/--config` 并在 `[2/4]` 行显示。
 
 验收脚本 `tools/config_matrix.sh`（运动序列逐像素断言 + 视频全链路，样本位于 `fixtures/config/`）实测：
@@ -495,6 +495,69 @@ main.exe upscale ... --config pipeline.cfg --config-out effective.cfg
 实测 **FR-12：11/11 通过**（CUDA 后端真机执行）。
 
 FR-12 单元测试覆盖：tile 校验（合法/非法值）、配置解析（注释/空白/CRLF/缺 `=` 报错）、预设绑定（fast 强制零参数）、优先级（显式 > 配置文件 > 预设）、CUDA tiled 与 untiled 三帧序列逐像素一致（window 融合开启，17×13 奇数尺寸）。
+
+### JSON/YAML 配置文件与优先级（FR-51）
+
+`--config <file>` 按扩展名支持 JSON、YAML 与旧式 `key = value`，三种格式共用同一组键；未知键、类型错误、语法错误均明确拒绝。
+
+- `.json`：顶层对象；可选 `pipeline` / `config` 嵌套对象，冲突时**嵌套块覆盖顶层同名键**；支持字符串/数字/布尔（`antiflicker: false` 等价 `off`）；
+- `.yaml` / `.yml`：扁平 `key: value` 子集，支持 `#` 注释、单双引号、一层 `pipeline:` / `config:` 缩进块；不支持列表/多行字符串，遇到时给出行号错误；
+- 其他扩展名（如 `.cfg`）：FR-12 旧式 `key = value`，保持兼容；
+- 键集合：`quality/model/engine/scale/sharpen/temporal/antiflicker/window/tile/batch/roi`。
+
+**优先级（高 → 低）**：
+
+1. 显式 CLI flag（如 `--scale 2`、`--sharpen 0.8`）；
+2. `--anti-flicker off` 对 `temporal` 的硬归零（显式 `--temporal` 仍更高）；
+3. 配置文件条目（JSON/YAML/legacy；嵌套块 > 顶层同名键）；
+4. quality preset 模板（`--quality speed|balanced|quality`）；
+5. 内置默认。
+
+即：显式命令行永远覆盖配置文件；配置文件覆盖 quality 预设与内置默认；`--anti-flicker off` 只影响 `temporal`，且显式 `--temporal` 优先。
+
+```json
+{"quality":"balanced","engine":"cpu","scale":2,"sharpen":0.4,"temporal":0.2,
+ "window":3,"pipeline":{"scale":3}}
+```
+
+```yaml
+# pipeline.yaml
+engine: cpu
+scale: 2
+sharpen: 0.4
+pipeline:
+  scale: 3
+```
+
+```bash
+# JSON：嵌套 pipeline.scale=3 生效
+./moonbit-vsr upscale --in in.ppm --out out.ppm --config pipeline.json
+# 显式 --scale 覆盖配置中的 scale
+./moonbit-vsr upscale --in in.ppm --out out.ppm --config pipeline.yaml --scale 2
+# config-out 按扩展名写回；可直接作为下次 --config
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ \
+  --config pipeline.json --config-out effective.yaml
+```
+
+验收脚本 `tools/config_format_matrix.sh`（无需 ffmpeg）：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| J01 | JSON 扁平配置生效（scale/sharpen/engine/window） | PASS |
+| J02 | YAML 注释/引号/嵌套 pipeline 块生效 | PASS |
+| J03 | 显式 CLI `--scale` 覆盖 JSON 配置 | PASS |
+| J04 | 配置文件覆盖 quality 预设 | PASS |
+| J05 | JSON 嵌套 pipeline 块覆盖顶层同名键 | PASS |
+| J06 | 非法 JSON 明确拒绝（含来源文件） | PASS |
+| J07 | JSON 非标量值明确拒绝 | PASS |
+| J08 | YAML 缩进/行格式错误明确拒绝（含行号） | PASS |
+| J09 | 未知配置键明确拒绝 | PASS |
+| J10 | config-out `.json` 可加载复现 | PASS |
+| J11 | config-out `.yaml` 可加载复现 | PASS |
+| J12 | 旧式 `key = value`（`.cfg`）保持兼容 | PASS |
+| J13 | `--help` 列出 JSON/YAML 配置格式 | PASS |
+
+实测 **FR-51：13/13 通过**。单元测试覆盖：JSON 标量/嵌套覆盖/类型错误、YAML 注释/引号/嵌套/行号错误、配置覆盖预设而 CLI 覆盖配置、`.json`/`.yaml`/`.cfg` config-out 回读闭环。
 
 ### 大分辨率分块推理与拼接无缝（FR-13）
 
