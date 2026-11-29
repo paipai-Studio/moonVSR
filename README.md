@@ -53,7 +53,13 @@ src/codec/      视频编码 / 质量后端
   encoder.mbt       ffmpeg 编码、码控与音轨封装（FR-30/31/32）
   vmaf.mbt          VMAF 后端编排、libvmaf JSON 解析（FR-41）
   vmaf_bridge.c     临时 RGB24 流写入 / 后端命令执行（FR-41）
+src/api/        可选本地 HTTP API（FR-53）
+  job.mbt           作业请求解析、CLI 参数隔离、进度解析
+  server.mbt        async HTTP 路由、作业队列/子进程/结果查询
+  openapi.mbt       OpenAPI 3.0 文档
+cmd/api/        本地 HTTP API 可执行入口（moonbit-vsr-api）
 cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 按格式分发到适配器）
+docs/http_api.md  本地 HTTP API 接口文档
 tools/          demo、视频管线、运行监控、各 FR 验收矩阵脚本
 fixtures/       测试样本（fixtures/models/ 为 FR-20/21/22 示例模型文件）
 ```
@@ -75,6 +81,12 @@ moon build --target native --release
 ```bash
 ./moonbit-vsr --help
 ./moonbit-vsr --version
+```
+
+可选本地 HTTP API（FR-53）同样有包装器 `./moonbit-vsr-api`，构建后可直接启动：
+
+```bash
+./moonbit-vsr-api --host 127.0.0.1 --port 8080 --max-jobs 4
 ```
 
 ## 用法
@@ -1382,6 +1394,53 @@ frame 8/8 (100%) | 4 ms | avg 4 ms | eta 0 s
 | P12 | raw + JSON：进度事件结构化且到达 100% | PASS |
 
 实测 **FR-52：12/12 通过**。单元测试覆盖：`--log-format` 解析/运行时切换、百分比计算、ETA 时长格式化、帮助文本包含日志格式。
+
+### 本地 HTTP API（FR-53，可选模块）
+
+可选的本地 HTTP 服务 `moonbit-vsr-api`，用于提交 `moonbit-vsr upscale` 作业、轮询状态/进度、获取结果。接口文档见 [`docs/http_api.md`](docs/http_api.md)，并可在运行时访问 `GET /openapi.json`。
+
+```bash
+moon build --target native
+./moonbit-vsr-api --host 127.0.0.1 --port 8080 --work-dir .moonvsr-api --max-jobs 4
+```
+
+- **提交**：`POST /v1/jobs`，JSON 字段 `input`（单帧）或 `input_dir`（序列）二选一，可选 `model/scale/engine/config/log_level`；返回 `202` + job id；
+- **查询**：`GET /v1/jobs/{id}` 返回状态/进度/结果元数据；`GET /v1/jobs/{id}/result` 返回结构化结果；
+- **取结果**：单帧 `GET /v1/jobs/{id}/output` 返回 PPM 字节；序列 `GET /v1/jobs/{id}/outputs` 返回帧列表；`GET /v1/jobs/{id}/log` 返回日志（含 FR-52 JSON progress 事件）；
+- **并发隔离**：每个作业在 `<work-dir>/jobs/<job-id>/` 独立目录、独立子进程中运行；输出路径由服务器分配（客户端不能指定输出路径），`--max-jobs` 用信号量限制并发，状态为 `queued/running/succeeded/failed`；
+- **文档**：`docs/http_api.md` 覆盖端点、请求/响应 schema、状态码、并发与安全边界；`GET /openapi.json` 是 OpenAPI 3.0 描述；
+- **安全边界**：默认只绑定 `127.0.0.1`，无鉴权；请求中的输入路径是服务器本地路径，适合本机/内网受控环境。
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"/data/frame.ppm","model":"fast","scale":2,"engine":"cpu"}'
+curl -sS http://127.0.0.1:8080/v1/jobs/<id>
+curl -sS http://127.0.0.1:8080/v1/jobs/<id>/output -o result.ppm
+```
+
+验收脚本 `tools/http_api_matrix.sh`：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| A01 | `/health` 返回状态/版本/并发上限 | PASS |
+| A02 | 单帧作业提交 → 成功 → result → 下载 PPM | PASS |
+| A03 | 序列作业 success → report → outputs（4 帧） | PASS |
+| A04 | `/v1/jobs` 列出作业 | PASS |
+| A05 | 未知作业 404 | PASS |
+| A06 | `input` 与 `input_dir` 同时给出 400 | PASS |
+| A07 | 非法 JSON 400 | PASS |
+| A08 | 未知字段 400 | PASS |
+| A09 | 输入路径不存在 400 | PASS |
+| A10 | 作业日志包含 FR-52 结构化进度 | PASS |
+| A11 | OpenAPI 包含端点与 schema | PASS |
+| A12 | 根索引列出端点 | PASS |
+| A13 | 3 个并发作业 id/dir/output 全部隔离且成功 | PASS |
+| A14 | 非法 model → failed + 非零退出 + result 409 | PASS |
+| A15 | 不支持的方法 405 | PASS |
+| A16 | 单帧/序列用错 output 端点 400 | PASS |
+
+实测 **FR-53：16/16 通过**（本地 HTTP 服务、作业隔离、结果获取与 OpenAPI 文档）。单元测试覆盖：作业请求解析/字段校验、CLI 参数与输出目录隔离、FR-52 进度事件解析、job id 唯一性。
 
 ## 环境说明与限制
 

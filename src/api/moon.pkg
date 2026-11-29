@@ -1,0 +1,18 @@
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/semaphore",
+  "moonbitlang/core/json",
+  "moonbitlang/core/env",
+  "moonbitlang/x/fs",
+}
+
+options(
+  targets: {
+    "job.mbt": [ "native" ],
+    "server.mbt": [ "native" ],
+    "openapi.mbt": [ "native" ],
+  },
+)

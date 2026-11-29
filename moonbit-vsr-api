@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# FR-53: optional local HTTP API entry point.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ -n "${MOONVSR_API_BIN:-}" ] && [ -x "${MOONVSR_API_BIN}" ]; then
+  exec "${MOONVSR_API_BIN}" "$@"
+fi
+
+for candidate in \
+  "$ROOT/_build/native/release/build/cmd/api/api.exe" \
+  "$ROOT/_build/native/debug/build/cmd/api/api.exe"; do
+  if [ -x "$candidate" ]; then
+    exec "$candidate" "$@"
+  fi
+done
+
+echo "moonbit-vsr-api: native binary not found; run: moon build --target native" >&2
+exit 127
