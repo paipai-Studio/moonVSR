@@ -266,12 +266,13 @@ tools/precision_matrix.sh         # FR-22 FP32/FP16/INT8 精度切换与输出�
 ### 容器支持矩阵（FR-01）
 
 ```bash
-tools/container_matrix.sh              # 生成 10s 样本 + 解码检查 + 完整超分管线
-tools/container_matrix.sh --decode-only
-tools/container_matrix.sh --seconds 3  # 调试用短样本
+tools/container_matrix.sh                 # 10s 样本 + 解码检查 + 完整超分管线
+tools/container_matrix.sh --decode-only   # 只做解码检查（缓存命中时约 3 秒）
+tools/container_matrix.sh --seconds 3     # 调试用短样本（文件名 sample_3s.*，不覆盖 10s 样本）
+tools/container_matrix.sh --regen         # 忽略缓存，强制重新生成样本
 ```
 
-为每种容器生成 1 个 10 秒样本（320×180 / 30fps / 含音轨，保存在 `fixtures/containers/`），先做全片解码检查，再走「抽帧 → GPU 超分 → 重编码 → 一致性校验」全链路：
+为每种容器生成 1 个 10 秒样本（320×180 / 30fps / 含音轨，保存在 `fixtures/containers/`），先做全片解码检查，再走「抽帧 → GPU 超分 → 重编码 → 一致性校验」全链路。样本按秒数命名（`sample_10s.mp4` 等）；复用前会校验（解码无错误 + 时长与 `--seconds` 匹配），校验通过直接复用并在表格行尾标注 `(cached)`，样本缺失、损坏或时长不符时自动重建，`--regen` 强制重建。
 
 | 容器 | 编码 | 帧数 | 解码 | 超分+校验 |
 | --- | --- | --- | --- | --- |
@@ -281,7 +282,7 @@ tools/container_matrix.sh --seconds 3  # 调试用短样本
 | AVI | MPEG-4 / MP3 | 300 | ok | PASS |
 | WebM | VP9 / Opus | 300 | ok | PASS |
 
-实测 **FR-01：5/5 通过**。样本可随时删除后由脚本重新生成。
+实测 **FR-01：5/5 通过**（缓存复用时全链路约 49 秒，`--decode-only` 约 3 秒，`--regen` 全量重建约 53 秒）。样本可随时删除后由脚本重新生成。
 
 ### 音轨透传与选择（FR-04）
 

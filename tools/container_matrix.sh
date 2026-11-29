@@ -7,7 +7,8 @@
 #
 #   tools/container_matrix.sh                 # 默认 10 秒，样本保存在 fixtures/containers/
 #   tools/container_matrix.sh --decode-only   # 只做解码检查
-#   tools/container_matrix.sh --seconds 3     # 缩短样本（调试用）
+#   tools/container_matrix.sh --seconds 3     # 缩短样本（调试用，文件名随秒数变化）
+#   tools/container_matrix.sh --regen         # 忽略缓存，强制重新生成样本
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,12 +16,14 @@ SAMPLES="$ROOT/fixtures/containers"
 SECONDS_PER_SAMPLE=10
 DECODE_ONLY=0
 KEEP=0
+REGEN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --decode-only) DECODE_ONLY=1; shift ;;
     --seconds) SECONDS_PER_SAMPLE="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
+    --regen) REGEN=1; shift ;;
     -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -67,6 +70,16 @@ decode_check() {
   fi
 }
 
+sample_usable() {
+  local f="$1" dur err="$WORK/cache_check.err"
+  [ -s "$f" ] || return 1
+  ffmpeg -v error -i "$f" -f null - 2>"$err" || return 1
+  [ -s "$err" ] && return 1
+  dur="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$f" 2>/dev/null | head -1)"
+  awk -v d="$dur" -v want="$SECONDS_PER_SAMPLE" \
+    'BEGIN { exit (d < want - 0.5 || d > want + 0.5) ? 1 : 0 }'
+}
+
 printf '%-9s %-15s %-9s %-8s %-9s %-9s %s\n' \
   "container" "codec" "duration" "frames" "decode" "upscale" "verify"
 echo "---------------------------------------------------------------------------"
@@ -79,13 +92,23 @@ FAIL_LIST=()
 run_case() {
   local name="$1" ext="$2" vcodec="$3"
   shift 3
-  local sample="$SAMPLES/sample_10s.$ext"
+  local sample="$SAMPLES/sample_${SECONDS_PER_SAMPLE}s.$ext"
   TOTAL=$((TOTAL + 1))
 
-  if ! gen_sample "$sample" "$@"; then
-    printf '%-9s %-15s %s\n' "$name" "$vcodec" "GEN FAILED"
-    FAILED=$((FAILED + 1)); FAIL_LIST+=("$name:generate"); return
+  local cached=0
+  if [ "$REGEN" = "0" ] && sample_usable "$sample"; then
+    cached=1
+    echo "[cache] reuse $sample" >&2
+  else
+    rm -f "$sample"
+    if ! gen_sample "$sample" "$@"; then
+      rm -f "$sample"
+      printf '%-9s %-15s %s\n' "$name" "$vcodec" "GEN FAILED"
+      FAILED=$((FAILED + 1)); FAIL_LIST+=("$name:generate"); return
+    fi
   fi
+  local cache_txt=""
+  [ "$cached" = "1" ] && cache_txt="(cached)"
 
   local dur frames dec
   dur="$(probe_v stream=duration "$sample")"
@@ -108,8 +131,8 @@ run_case() {
     else
       FAILED=$((FAILED + 1)); FAIL_LIST+=("$name:decode")
     fi
-    printf '%-9s %-15s %-9s %-8s %-9s %-9s %s\n' \
-      "$name" "$vcodec" "${dur}s" "$frames" "$dec_txt" "-" "-"
+    printf '%-9s %-15s %-9s %-8s %-9s %-9s %s %s\n' \
+      "$name" "$vcodec" "${dur}s" "$frames" "$dec_txt" "-" "-" "$cache_txt"
     return
   fi
 
@@ -133,8 +156,8 @@ run_case() {
     cp "$log" "$WORK/fail_$name.log" 2>/dev/null || true
   fi
 
-  printf '%-9s %-15s %-9s %-8s %-9s %-9s %s\n' \
-    "$name" "$vcodec" "${dur}s" "$frames" "$dec_txt" "$up_txt" "$ver_txt"
+  printf '%-9s %-15s %-9s %-8s %-9s %-9s %s %s\n' \
+    "$name" "$vcodec" "${dur}s" "$frames" "$dec_txt" "$up_txt" "$ver_txt" "$cache_txt"
 }
 
 echo "[gen+check] ${SECONDS_PER_SAMPLE}s samples -> $SAMPLES"
