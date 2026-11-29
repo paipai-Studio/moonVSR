@@ -1332,3 +1332,45 @@ test "init log level changes runtime verbosity (FR-50)" {
   inspect(failed, content="true")
   init_log_level(["moonvsr", "upscale"])
 }
+
+///|
+test "log format parsing and runtime selection (FR-52)" {
+  inspect(parse_log_format("text").label(), content="text")
+  inspect(parse_log_format("json").label(), content="json")
+  let failed = try {
+    ignore(parse_log_format("xml"))
+    false
+  } catch {
+    msg => "\{msg}".contains("invalid --log-format")
+  }
+  inspect(failed, content="true")
+  init_log_format(["moonvsr", "upscale", "--log-format", "json"])
+  inspect(current_log_format().label(), content="json")
+  init_log_format(["moonvsr", "upscale"])
+  inspect(current_log_format().label(), content="text")
+  let missing = try {
+    ignore(init_log_format(["moonvsr", "upscale", "--log-format"]))
+    false
+  } catch {
+    msg => "\{msg}".contains("--log-format requires a value")
+  }
+  inspect(missing, content="true")
+  init_log_format(["moonvsr", "upscale"])
+}
+
+///|
+test "progress percent and duration formatting (FR-52)" {
+  inspect(progress_percent(0, 10), content="0")
+  inspect(progress_percent(3, 10), content="30")
+  inspect(progress_percent(10, 10), content="100")
+  inspect(progress_percent(1, 0), content="0")
+  inspect(format_duration_ms(0UL), content="0 s")
+  inspect(format_duration_ms(345UL), content="345 ms")
+  inspect(format_duration_ms(1250UL), content="1.2 s")
+  inspect(format_duration_ms(1000UL), content="1.0 s")
+}
+
+///|
+test "usage documents log format (FR-52)" {
+  inspect(usage().contains("--log-format text|json"), content="true")
+}

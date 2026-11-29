@@ -1299,7 +1299,7 @@ JSON 报告示例（节选）：
 - **入口**：`./moonbit-vsr <command> ...`；构建 `moon build --target native --release` 后优先 release，缺失回退 debug；
 - **输入 / 输出**：`--in` / `--in-dir` / `--in-raw`，`--out` / `--out-dir`；
 - **模型 / 倍率 / 配置**：`--model`、`--scale`、`--config` / `--config-out`；
-- **日志级别**：`--log-level error|warn|info|debug`（默认 `info`）；`--quiet` 仍可只抑制逐帧进度。`error` 抑制 config/summary/进度/设备等运行日志，`debug` 额外打印 `debug   :` 诊断；`probe/quality/models/infer` 的结果输出不受影响；
+- **日志级别 / 格式**：`--log-level error|warn|info|debug`（默认 `info`）；`--log-format text|json`（默认 `text`，见 FR-52）；`--quiet` 仍可只抑制逐帧进度。`error` 抑制 config/summary/进度/设备等运行日志，`debug` 额外打印 `debug   :` 诊断；`probe/quality/models/infer` 的结果输出不受影响；
 - **帮助 / 版本**：`-h`、`--help`、`help`、`--version`、`version`；
 - 未知命令、非法或缺少取值的 `--log-level` 均非零退出并明确报错。
 
@@ -1332,6 +1332,56 @@ JSON 报告示例（节选）：
 | C12 | `--config-out` 保存生效配置 | PASS |
 
 实测 **FR-50：12/12 通过**（包装器入口 + 帮助/版本 + 参数校验 + 示例命令 + 日志级别行为）。单元测试覆盖：`--log-level` 解析与运行时切换、帮助文本包含全部必需参数。
+
+### 进度输出与结构化日志（FR-52）
+
+长任务（`--in-dir` / `--in-raw` 序列）逐帧输出完成百分比与剩余时间估计：
+
+```text
+frame 1/8 (12%) | 5 ms | avg 5 ms | eta 35 ms
+frame 2/8 (25%) | 4 ms | avg 4 ms | eta 24 ms
+...
+frame 8/8 (100%) | 4 ms | avg 4 ms | eta 0 s
+```
+
+- **百分比**：`done/total` 同时给出 `(NN%)`；
+- **剩余时间**：`avg = 已用墙钟时间 / 已完成帧数`，`eta = (total - done) * avg`；不足 1 秒显示 `ms`，否则显示 `x.y s`（短任务也会给出估算值）；
+- **raw 模式**同步输出百分比/avg/ETA，并保留 `raw -> ppm` 汇信息；
+- `--quiet` 抑制逐帧进度但保留 `summary`；`--log-level error` 抑制所有 info/progress（输出文件仍写入）；
+- `--log-format text|json`（默认 `text`）：JSON 模式每个运行日志一行结构化 JSON：
+
+```json
+{"event":"progress","phase":"dir","done":3,"total":8,"percent":37.5,"frame_ms":4,"avg_ms":4,"eta_ms":20,"detail":""}
+{"level":"info","message":"summary : 8 frames | total 34 ms | avg 4 ms | ..."}
+{"level":"error","message":"error: unknown command: foo"}
+```
+
+查询命令（`probe/quality/infer/models`）的结果仍保持人类可读文本；进度与运行日志（info/warn/debug/error）在 JSON 模式下结构化。非法/缺值 `--log-format` 明确拒绝。
+
+```bash
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --log-format json
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --quiet   # 仅 summary
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --log-level error
+```
+
+验收脚本 `tools/progress_matrix.sh`：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| P01 | dir 文本进度含百分比/avg/ETA，百分比单调到 100% 且摘要存在 | PASS |
+| P02 | `--quiet` 抑制逐帧进度但保留摘要 | PASS |
+| P03 | raw 文本进度含百分比/ETA/`raw -> ppm` | PASS |
+| P04 | JSON 进度事件含 event/phase/done/total/percent/frame_ms/avg_ms/eta_ms | PASS |
+| P05 | JSON 运行日志为 level/message 结构（config/summary） | PASS |
+| P06 | JSON 模式错误日志为结构化对象 | PASS |
+| P07 | 非法 `--log-format` 明确拒绝 | PASS |
+| P08 | `--log-format` 缺值明确拒绝 | PASS |
+| P09 | `--log-level error` 抑制进度 | PASS |
+| P10 | `--help` 列出 `--log-format text|json` | PASS |
+| P11 | `--quiet` + JSON：无 progress 事件，但保留 summary 事件 | PASS |
+| P12 | raw + JSON：进度事件结构化且到达 100% | PASS |
+
+实测 **FR-52：12/12 通过**。单元测试覆盖：`--log-format` 解析/运行时切换、百分比计算、ETA 时长格式化、帮助文本包含日志格式。
 
 ## 环境说明与限制
 

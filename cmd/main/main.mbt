@@ -53,6 +53,7 @@ fn usage() -> String {
     #|  -h, --help                          print this help and exit
     #|  --version                           print version and exit
     #|  --log-level error|warn|info|debug   runtime log verbosity (default info)
+    #|  --log-format text|json              runtime log format (default text)
     #|
     #|common pipeline parameters (see below for the full list):
     #|  --in <frame.ppm> / --in-dir <dir> / --in-raw <frames>
@@ -1118,7 +1119,9 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     if resume_on && plan[idx] {
       skipped = skipped + 1
       if !quiet {
-        println("frame \{idx + 1}/\{count} | skipped (already done)")
+        log_info(
+          "frame \{idx + 1}/\{count} (\{progress_percent(idx + 1, count).to_int()}%) | skipped (already done)",
+        )
       }
       idx = idx + 1
       continue
@@ -1233,7 +1236,14 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       None => "ppm"
     }
     if !quiet {
-      println("frame \{done}/\{count} | \{frame_ms} ms | raw -> \{sink_txt}")
+      let elapsed = @env.now() - started
+      let avg_ms = if done > 0 { elapsed / done.to_uint64() } else { 0UL }
+      let eta_ms = if done > 0 && done < count {
+        (count - done).to_uint64() * avg_ms
+      } else {
+        0UL
+      }
+      log_progress("raw", done, count, frame_ms, avg_ms, eta_ms, "raw -> " + sink_txt)
     }
     idx = g
   }
@@ -1458,10 +1468,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   )
   log_info("batch   : " + processor.batch_status(options, cfg.batch))
   log_info(cfg.summary())
-  let quiet = (match flag_value(args, "--quiet") {
-    Some(_) => true
-    None => false
-  }) || !info_enabled()
+  let quiet = has_flag(args, "--quiet") || !info_enabled()
   let total = files.length()
   // FR-17 checkpoint resume: the expected output size comes from the first
   // input frame (output = whole frame scaled; ROI keeps full-frame output).
@@ -1586,7 +1593,9 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     if resume_on && plan[idx] {
       skipped = skipped + 1
       if !quiet {
-        println("frame \{idx + 1}/\{total} | skipped (already done)")
+        log_info(
+          "frame \{idx + 1}/\{total} (\{progress_percent(idx + 1, total).to_int()}%) | skipped (already done)",
+        )
       }
       idx = idx + 1
       continue
@@ -1678,11 +1687,13 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       }
       if !quiet {
         let elapsed = @env.now() - started
-        let avg_ms = (elapsed.to_double() / done.to_double()).to_int()
-        let eta_s = (total - done) * avg_ms / 1000
-        println(
-          "frame \{done}/\{total} | \{frame_ms} ms | avg \{avg_ms} ms | eta \{eta_s} s",
-        )
+        let avg_ms = if done > 0 { elapsed / done.to_uint64() } else { 0UL }
+        let eta_ms = if done > 0 && done < total {
+          (total - done).to_uint64() * avg_ms
+        } else {
+          0UL
+        }
+        log_progress("dir", done, total, frame_ms, avg_ms, eta_ms, "")
       }
     }
     idx = g
@@ -2095,6 +2106,7 @@ fn main {
   }
   try {
     init_log_level(args)
+    init_log_format(args)
     log_debug(
       "debug   : command=\{command} log-level=\{current_log_level().label()}",
     )
