@@ -60,7 +60,8 @@ printf '  %-10s %s\n' "双三次" "$(metric "$WORK/bic")"
 printf '  %-10s %s\n' "moonVSR" "$(metric "$WORK/ours")"
 printf '  %-10s %s\n' "moonVSR(纯Lanczos)" "$(metric "$WORK/ours0")"
 
-OUT="${OUT:-$ROOT/release_demo_${SCALE}x.mp4}"
+OUT="${OUT:-$ROOT/demos/release_demo_${SCALE}x.mp4}"
+mkdir -p "$(dirname "$OUT")"
 ffmpeg -v error -y -framerate 30 -i "$WORK/ours/frame_%06d.ppm" \
   -c:v libx264 -crf 18 -pix_fmt yuv420p "$OUT"
 echo "示例视频: $OUT"

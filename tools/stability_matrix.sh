@@ -219,7 +219,7 @@ TOTAL=$((TOTAL + 1))
 DLOG="$WORK/log_S13.txt"
 if "$ROOT/tools/stability_demo.sh" > "$DLOG" 2>&1; then
   METRIC="$(grep -a 'metric :' "$DLOG" | sed 's/\x1b\[[0-9;]*m//g' | head -1)"
-  if [ -f "$ROOT/release_demo_stability_compare.mp4" ]; then
+  if [ -f "$ROOT/demos/release_demo_stability_compare.mp4" ]; then
     PASSED=$((PASSED + 1))
     printf '%-5s %-46s %s\n' "S13" "subjective samples + flicker metric" "PASS (${METRIC#metric : })"
   else

@@ -696,7 +696,7 @@ tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --quality speed      # 视频管线省�
 
 `--anti-flicker on|off`（默认 on）提供帧间闪烁的时域稳定性开关：off 为硬关闭，temporal 强制 0（复用 FR-11 时序窗口机制，GPU/CUDA 管线零改动），显式 `--temporal` 仍然优先；on 保持 quality 档位 / config / flag 提供的时序权重。优先级：显式 CLI flag > anti-flicker off > config 条目 > 档位模板 > 内置默认。开关状态进入流水线配置（摘要行 `antiflicker=`、config 键 `antiflicker`、config-out 回写、ffmpeg_vsr.sh 透传）。
 
-主观样例可对比：`tools/stability_demo.sh` 生成含帧间亮度抖动 + 独立噪声闪烁 + 运动的合成序列，分别以开关关闭/开启超分，输出 `release_demo_stability_off.mp4` / `release_demo_stability_on.mp4` / `release_demo_stability_compare.mp4`（左 off 右 on 并排），并附帧间 MAD 闪烁度量（相邻帧平均绝对差，`tools/lib/verify_flicker.py`）——运动贡献两组相同，MAD 差值即闪烁抑制效果。
+主观样例可对比：`tools/stability_demo.sh` 生成含帧间亮度抖动 + 独立噪声闪烁 + 运动的合成序列，分别以开关关闭/开启超分，输出 `demos/release_demo_stability_off.mp4` / `demos/release_demo_stability_on.mp4` / `demos/release_demo_stability_compare.mp4`（左 off 右 on 并排），并附帧间 MAD 闪烁度量（相邻帧平均绝对差，`tools/lib/verify_flicker.py`）——运动贡献两组相同，MAD 差值即闪烁抑制效果。
 
 ```bash
 # 时域稳定性开关（FR-16）

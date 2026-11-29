@@ -2,14 +2,14 @@
 # FR-16 主观样例：时域稳定性开关（anti-flicker off vs on）可对比输出
 #
 # 生成带帧间亮度抖动 + 噪声闪烁 + 运动的合成序列，分别以开关关闭/开启超分：
-#   release_demo_stability_off.mp4      anti-flicker off（temporal=0，闪烁保留）
-#   release_demo_stability_on.mp4       anti-flicker on（temporal=0.35 window=5，帧间平滑）
-#   release_demo_stability_compare.mp4  并排对比（左 off / 右 on）
+#   demos/release_demo_stability_off.mp4      anti-flicker off（temporal=0，闪烁保留）
+#   demos/release_demo_stability_on.mp4       anti-flicker on（temporal=0.35 window=5，帧间平滑）
+#   demos/release_demo_stability_compare.mp4  并排对比（左 off / 右 on）
 #
 # 同时打印帧间 MAD 闪烁度量（相邻帧平均绝对差），on 应显著低于 off：
 # 运动贡献两组相同，MAD 差值即时域稳定的闪烁抑制效果。
 #
-# usage: tools/stability_demo.sh     # mp4 输出到项目根目录（已在 .gitignore）
+# usage: tools/stability_demo.sh     # mp4 输出到 demos/（已 gitignore）
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,18 +71,19 @@ else
   exit 1
 fi
 
+mkdir -p "$ROOT/demos"
 ffmpeg -v error -y -framerate 30 -i "$WORK/out_off/frame_%06d.ppm" \
-  -c:v libx264 -crf 18 -pix_fmt yuv420p "$ROOT/release_demo_stability_off.mp4"
+  -c:v libx264 -crf 18 -pix_fmt yuv420p "$ROOT/demos/release_demo_stability_off.mp4"
 ffmpeg -v error -y -framerate 30 -i "$WORK/out_on/frame_%06d.ppm" \
-  -c:v libx264 -crf 18 -pix_fmt yuv420p "$ROOT/release_demo_stability_on.mp4"
+  -c:v libx264 -crf 18 -pix_fmt yuv420p "$ROOT/demos/release_demo_stability_on.mp4"
 ffmpeg -v error -y \
   -framerate 30 -i "$WORK/out_off/frame_%06d.ppm" \
   -framerate 30 -i "$WORK/out_on/frame_%06d.ppm" \
   -filter_complex "[0:v][1:v]hstack=inputs=2" \
-  -c:v libx264 -crf 18 -pix_fmt yuv420p "$ROOT/release_demo_stability_compare.mp4"
+  -c:v libx264 -crf 18 -pix_fmt yuv420p "$ROOT/demos/release_demo_stability_compare.mp4"
 
-echo "samples (see project root):"
+echo "samples (see demos/):"
 echo "  left  = anti-flicker off  (temporal=0, flicker preserved)"
 echo "  right = anti-flicker on   (temporal=0.6 window=7, stabilized)"
-echo "  release_demo_stability_compare.mp4"
+echo "  demos/release_demo_stability_compare.mp4"
 echo "FR-16 demo: PASS"

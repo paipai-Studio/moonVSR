@@ -38,8 +38,8 @@ fixtures/scale/
 fixtures/stability/
 fixtures/window/
 
-# demo output
-release_demo_*.mp4
+# demo output (tools/demo.sh, tools/stability_demo.sh)
+demos/
 
 # FR-17 checkpoint-resume frame cache (bound to a video output file)
 *.frames_cache/
