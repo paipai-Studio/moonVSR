@@ -38,11 +38,15 @@ pub struct ReportHints {
 ///|
 /// PSNR metrics computed against a reference-frame directory; absent (None)
 /// when no reference was provided ("metrics, if computed"). FR-41 adds the
-/// optional VMAF score to the same metrics object.
+/// optional VMAF score to the same metrics object; FR-40 adds the SSIM
+/// average plus its min/max spread across compared frames.
 pub struct ReportMetrics {
   psnr_avg : Double
   psnr_min : Double
   psnr_max : Double
+  ssim_avg : Double
+  ssim_min : Double
+  ssim_max : Double
   frames_compared : Int32
   vmaf : ReportVmaf?
 }
@@ -127,6 +131,9 @@ fn QualityReport::metrics_json(self : QualityReport) -> Json {
         ("psnr_avg_db", Json::number(m.psnr_avg)),
         ("psnr_min_db", Json::number(m.psnr_min)),
         ("psnr_max_db", Json::number(m.psnr_max)),
+        ("ssim_avg", Json::number(m.ssim_avg)),
+        ("ssim_min", Json::number(m.ssim_min)),
+        ("ssim_max", Json::number(m.ssim_max)),
         ("frames_compared", Json::number(m.frames_compared.to_double())),
         ("vmaf", vmaf),
       ])
@@ -143,6 +150,12 @@ fn ReportHints::to_json(self : ReportHints) -> Json {
     ("sharpness", Json::string(self.sharpness)),
     ("compression_artifacts", Json::string(self.compression_artifacts)),
     ("summary", Json::string(self.summary)),
+    (
+      "method",
+      Json::string(
+        "advisory: laplacian sharpness + 8x8 block-boundary ratio (no ground truth)",
+      ),
+    ),
   ])
   Json::object(m)
 }
@@ -193,8 +206,8 @@ fn QualityReport::csv_vmaf_row(self : QualityReport) -> String {
 fn QualityReport::csv_metrics_row(self : QualityReport) -> String {
   match self.metrics {
     Some(m) =>
-      "\{m.psnr_avg},\{m.psnr_min},\{m.psnr_max},\{m.frames_compared}"
-    None => ",,,"
+      "\{m.psnr_avg},\{m.psnr_min},\{m.psnr_max},\{m.ssim_avg},\{m.ssim_min},\{m.ssim_max},\{m.frames_compared}"
+    None => ",,,,,,"
   }
 }
 
@@ -209,7 +222,7 @@ fn QualityReport::csv_hints_row(self : QualityReport) -> String {
 ///|
 fn report_csv_header(has_hints : Bool) -> String {
   let base =
-    "model,engine,scale,sharpen,temporal,antiflicker,window,tile,batch,roi,quality,fps,codec,vmaf_backend,vmaf_model,total_ms,frames,avg_ms,min_ms,max_ms,fps,vmaf_avg,vmaf_min,vmaf_max,vmaf_frames,psnr_avg_db,psnr_min_db,psnr_max_db,frames_compared"
+    "model,engine,scale,sharpen,temporal,antiflicker,window,tile,batch,roi,quality,fps,codec,vmaf_backend,vmaf_model,total_ms,frames,avg_ms,min_ms,max_ms,fps,vmaf_avg,vmaf_min,vmaf_max,vmaf_frames,psnr_avg_db,psnr_min_db,psnr_max_db,ssim_avg,ssim_min,ssim_max,frames_compared"
   if has_hints {
     base + ",sharpness_hint,compression_artifacts_hint"
   } else {
@@ -255,12 +268,14 @@ pub fn write_report(path : String, report : QualityReport) -> Unit raise {
 /// pipeline produces them; metrics() collapses the samples into a report.
 pub struct MetricsCollector {
   samples : Ref[Array[Double]]
+  ssim_samples : Ref[Array[Double]]
 }
 
 ///|
 pub fn MetricsCollector::create() -> MetricsCollector {
   let samples : Array[Double] = []
-  { samples: Ref(samples) }
+  let ssim_samples : Array[Double] = []
+  { samples: Ref(samples), ssim_samples: Ref(ssim_samples) }
 }
 
 ///|
@@ -284,11 +299,13 @@ pub fn MetricsCollector::compare(
     p = 99.0
   }
   self.samples.val.push(p)
+  self.ssim_samples.val.push(@core.ssim(output, reference))
 }
 
 ///|
 pub fn MetricsCollector::metrics(self : MetricsCollector) -> ReportMetrics? {
   let s = self.samples.val
+  let sv = self.ssim_samples.val
   if s.length() == 0 {
     return None
   }
@@ -304,10 +321,25 @@ pub fn MetricsCollector::metrics(self : MetricsCollector) -> ReportMetrics? {
       max_v = s[i]
     }
   }
+  let mut ssim_sum = 0.0
+  let mut ssim_min_v = sv[0]
+  let mut ssim_max_v = sv[0]
+  for i in 0..<sv.length() {
+    ssim_sum = ssim_sum + sv[i]
+    if sv[i] < ssim_min_v {
+      ssim_min_v = sv[i]
+    }
+    if sv[i] > ssim_max_v {
+      ssim_max_v = sv[i]
+    }
+  }
   Some({
     psnr_avg: sum / s.length().to_double(),
     psnr_min: min_v,
     psnr_max: max_v,
+    ssim_avg: ssim_sum / sv.length().to_double(),
+    ssim_min: ssim_min_v,
+    ssim_max: ssim_max_v,
     frames_compared: s.length(),
     vmaf: None,
   })
@@ -316,7 +348,8 @@ pub fn MetricsCollector::metrics(self : MetricsCollector) -> ReportMetrics? {
 ///|
 pub fn MetricsCollector::describe(self : MetricsCollector) -> String {
   match self.metrics() {
-    Some(m) => "psnr \{m.psnr_avg} dB avg over \{m.frames_compared} frames"
+    Some(m) =>
+      "psnr \{m.psnr_avg} dB / ssim \{m.ssim_avg} avg (\{m.ssim_min}..\{m.ssim_max}) over \{m.frames_compared} frames"
     None => "no metrics computed"
   }
 }
@@ -341,8 +374,9 @@ pub fn HintCollector::add(
   self : HintCollector,
   img : @core.Image,
 ) -> Unit {
-  self.sharpness_sum.val = self.sharpness_sum.val + @core.sharpness_score(img)
-  self.blockiness_sum.val = self.blockiness_sum.val + @core.blockiness_score(img)
+  let (sharp, block) = @core.quality_scores(img)
+  self.sharpness_sum.val = self.sharpness_sum.val + sharp
+  self.blockiness_sum.val = self.blockiness_sum.val + block
   self.frames.val = self.frames.val + 1
 }
 

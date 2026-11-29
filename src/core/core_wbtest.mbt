@@ -107,6 +107,61 @@ test "psnr identical images is high" {
 }
 
 ///|
+test "ssim identical images is exactly one" {
+  let img = Image::blank(16, 16)
+  img.set_rgb(3, 5, 12, 34, 56)
+  inspect(try! (ssim(img, img) > 0.999999), content="true")
+}
+
+///|
+test "ssim of different images stays below one" {
+  let a = Image::blank(16, 16)
+  let b = Image::blank(16, 16)
+  for y in 0..<16 {
+    for x in 0..<16 {
+      a.set_rgb(x, y, (x * 16) % 256, (y * 16) % 256, 96)
+      b.set_rgb(x, y, (y * 16) % 256, (x * 16) % 256, 160)
+    }
+  }
+  inspect(try! (ssim(a, b) < 1.0), content="true")
+  inspect(try! (ssim(a, b) > 0.0), content="true")
+}
+
+///|
+test "ssim rejects size mismatch" {
+  let a = Image::blank(16, 16)
+  let b = Image::blank(8, 16)
+  let failed_size = try {
+    ignore(ssim(a, b))
+    false
+  } catch {
+    _ => true
+  }
+  inspect(failed_size, content="true")
+}
+
+///|
+test "ssim handles images smaller than one window" {
+  let tiny = Image::blank(4, 4)
+  tiny.set_rgb(1, 1, 80, 40, 20)
+  inspect(try! (ssim(tiny, tiny) > 0.999999), content="true")
+  let tiny_b = Image::blank(4, 4)
+  tiny_b.set_rgb(1, 1, 200, 200, 200)
+  inspect(try! (ssim(tiny, tiny_b) < 1.0), content="true")
+  inspect(try! (ssim(tiny, tiny_b) > 0.0), content="true")
+}
+
+///|
+test "ssim covers non-multiple tail rows and columns" {
+  let a = Image::blank(13, 11)
+  let b = Image::blank(13, 11)
+  // the change lives in the tail region a plain 8x8 grid would drop
+  b.set_rgb(12, 10, 255, 255, 255)
+  inspect(try! (ssim(a, a) > 0.999999), content="true")
+  inspect(try! (ssim(a, b) < 1.0), content="true")
+}
+
+///|
 test "sharpen amount zero is identity" {
   let img = Image::blank(5, 5)
   img.set_rgb(2, 2, 255, 255, 255)

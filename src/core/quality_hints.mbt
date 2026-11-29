@@ -31,42 +31,65 @@ fn luma_at(img : Image, x : Int32, y : Int32) -> Double {
 }
 
 ///|
-/// Mean absolute Laplacian response on the luma channel. Smooth/blurred frames
-/// score near zero; detailed or sharp frames score higher.
-pub fn sharpness_score(img : Image) -> Double {
-  if img.width < 3 || img.height < 3 {
-    return 0.0
-  }
-  let mut acc = 0.0
-  for y in 1..<(img.height - 1) {
-    for x in 1..<(img.width - 1) {
-      let c = luma_at(img, x, y)
-      let lap = 4.0 * c -
-        luma_at(img, x - 1, y) -
-        luma_at(img, x + 1, y) -
-        luma_at(img, x, y - 1) -
-        luma_at(img, x, y + 1)
-      acc = acc + (if lap < 0.0 { -lap } else { lap })
+/// Extracts the luma plane once so both hint scores read each pixel's luma
+/// instead of recomputing the RGB->luma mix on every neighbour access.
+fn luma_plane(img : Image) -> Array[Double] {
+  let w = img.width
+  let plane = Array::make(w * img.height, 0.0)
+  for y in 0..<img.height {
+    for x in 0..<w {
+      plane[y * w + x] = luma_at(img, x, y)
     }
   }
-  acc / ((img.width - 2) * (img.height - 2)).to_double()
+  plane
 }
 
 ///|
-/// Coarse blockiness estimate: mean luma step across 8x8 block boundaries
-/// divided by the mean step inside blocks. A value around 1 means no obvious
-/// block grid; larger values suggest block/compression artifacts.
-pub fn blockiness_score(img : Image) -> Double {
-  if img.width < 16 || img.height < 16 {
+fn sharpness_from_plane(plane : Array[Double], w : Int32, h : Int32) -> Double {
+  if w < 3 || h < 3 {
+    return 0.0
+  }
+  let mut acc = 0.0
+  for y in 1..<(h - 1) {
+    let row = y * w
+    let up = row - w
+    let down = row + w
+    for x in 1..<(w - 1) {
+      let lap = 4.0 * plane[row + x] -
+        plane[row + x - 1] -
+        plane[row + x + 1] -
+        plane[up + x] -
+        plane[down + x]
+      acc = acc + (if lap < 0.0 { -lap } else { lap })
+    }
+  }
+  acc / ((w - 2) * (h - 2)).to_double()
+}
+
+///|
+/// Mean absolute Laplacian response on the luma channel. Smooth/blurred frames
+/// score near zero; detailed or sharp frames score higher.
+pub fn sharpness_score(img : Image) -> Double {
+  sharpness_from_plane(luma_plane(img), img.width, img.height)
+}
+
+///|
+fn blockiness_from_plane(
+  plane : Array[Double],
+  w : Int32,
+  h : Int32,
+) -> Double {
+  if w < 16 || h < 16 {
     return 1.0
   }
   let mut boundary_acc = 0.0
   let mut boundary_cnt = 0
   let mut inner_acc = 0.0
   let mut inner_cnt = 0
-  for y in 0..<img.height {
-    for x in 1..<img.width {
-      let d = luma_at(img, x, y) - luma_at(img, x - 1, y)
+  for y in 0..<h {
+    let row = y * w
+    for x in 1..<w {
+      let d = plane[row + x] - plane[row + x - 1]
       let step = if d < 0.0 { -d } else { d }
       if x % 8 == 0 {
         boundary_acc = boundary_acc + step
@@ -77,9 +100,9 @@ pub fn blockiness_score(img : Image) -> Double {
       }
     }
   }
-  for x in 0..<img.width {
-    for y in 1..<img.height {
-      let d = luma_at(img, x, y) - luma_at(img, x, y - 1)
+  for x in 0..<w {
+    for y in 1..<h {
+      let d = plane[y * w + x] - plane[(y - 1) * w + x]
       let step = if d < 0.0 { -d } else { d }
       if y % 8 == 0 {
         boundary_acc = boundary_acc + step
@@ -101,6 +124,25 @@ pub fn blockiness_score(img : Image) -> Double {
     0.0
   }
   boundary_mean / (inner_mean + 0.5)
+}
+
+///|
+/// Coarse blockiness estimate: mean luma step across 8x8 block boundaries
+/// divided by the mean step inside blocks. A value around 1 means no obvious
+/// block grid; larger values suggest block/compression artifacts.
+pub fn blockiness_score(img : Image) -> Double {
+  blockiness_from_plane(luma_plane(img), img.width, img.height)
+}
+
+///|
+/// FR-42: both hint scores from a single luma-plane extraction (the pipeline
+/// accumulates hints for every produced frame, so avoid extracting twice).
+pub fn quality_scores(img : Image) -> (Double, Double) {
+  let plane = luma_plane(img)
+  (
+    sharpness_from_plane(plane, img.width, img.height),
+    blockiness_from_plane(plane, img.width, img.height),
+  )
 }
 
 ///|

@@ -1002,6 +1002,9 @@ test "quality report json shape with and without metrics (FR-33)" {
     psnr_avg: 42.5,
     psnr_min: 40.1,
     psnr_max: 44.9,
+    ssim_avg: 0.912,
+    ssim_min: 0.905,
+    ssim_max: 0.921,
     frames_compared: 6,
     vmaf: None,
   })
@@ -1019,6 +1022,9 @@ test "quality report json shape with and without metrics (FR-33)" {
   let text = report.to_json().stringify()
   inspect(text.contains("\"config\":{\"model\":\""), content="true")
   inspect(text.contains("\"psnr_avg_db\":42.5"), content="true")
+  inspect(text.contains("\"ssim_avg\":0.912"), content="true")
+  inspect(text.contains("\"ssim_min\":0.905"), content="true")
+  inspect(text.contains("\"ssim_max\":0.921"), content="true")
   inspect(text.contains("\"frames_compared\":6"), content="true")
   // no metrics -> JSON null
   let bare = QualityReport::{
@@ -1069,10 +1075,10 @@ test "quality report csv row flattens config/timing/metrics (FR-33)" {
 test "metrics collector accumulates and clamps psnr (FR-33)" {
   let c = MetricsCollector::create()
   inspect(c.metrics() is None, content="true")
-  let a = @core.Image::blank(8, 6)
-  let b = @core.Image::blank(8, 6)
-  for y in 0..<6 {
-    for x in 0..<8 {
+  let a = @core.Image::blank(16, 8)
+  let b = @core.Image::blank(16, 8)
+  for y in 0..<8 {
+    for x in 0..<16 {
       a.set_rgb(x, y, x * 30, y * 40, 90)
       b.set_rgb(x, y, x * 30, y * 40, 90)
     }
@@ -1087,6 +1093,9 @@ test "metrics collector accumulates and clamps psnr (FR-33)" {
   }
   inspect(mm.frames_compared, content="1")
   inspect(mm.psnr_avg, content="99")
+  inspect(mm.ssim_avg > 0.999999, content="true")
+  inspect(mm.ssim_min > 0.999999, content="true")
+  inspect(mm.ssim_max > 0.999999, content="true")
   // mismatched size raises with a clear message
   let big = @core.Image::blank(16, 12)
   let failed = try {
@@ -1139,6 +1148,9 @@ test "quality report includes vmaf score and config (FR-41)" {
       psnr_avg: 42.5,
       psnr_min: 40.1,
       psnr_max: 44.9,
+      ssim_avg: 0.912,
+      ssim_min: 0.905,
+      ssim_max: 0.921,
       frames_compared: 4,
       vmaf: Some(ReportVmaf::{
         avg: 88.5,
@@ -1159,8 +1171,8 @@ test "quality report includes vmaf score and config (FR-41)" {
     lines[0].contains("vmaf_avg,vmaf_min,vmaf_max,vmaf_frames"),
     content="true",
   )
-  inspect(lines[0].split(",").count(), content="29")
-  inspect(lines[1].split(",").count(), content="29")
+  inspect(lines[0].split(",").count(), content="32")
+  inspect(lines[1].split(",").count(), content="32")
   inspect(lines[1].contains("vmaf_v0.6.1"), content="true")
   inspect(lines[1].contains("88.5"), content="true")
 }
@@ -1245,7 +1257,7 @@ test "quality report serializes hints only when enabled (FR-42)" {
   inspect(base.to_json().stringify().contains("\"hints\""), content="false")
   inspect(
     base.to_csv().split("\n").to_array()[0].split(",").count(),
-    content="29",
+    content="32",
   )
   let hinted = QualityReport::{
     cfg,
@@ -1264,6 +1276,7 @@ test "quality report serializes hints only when enabled (FR-42)" {
   }
   let text = hinted.to_json().stringify()
   inspect(text.contains("\"hints\":{"), content="true")
+  inspect(text.contains("\"method\":\"advisory:"), content="true")
   inspect(text.contains("\"sharpness\":\"high\""), content="true")
   inspect(text.contains("\"compression_artifacts\":\"low\""), content="true")
   let lines = hinted.to_csv().split("\n").to_array()
@@ -1271,8 +1284,8 @@ test "quality report serializes hints only when enabled (FR-42)" {
     lines[0].contains("sharpness_hint,compression_artifacts_hint"),
     content="true",
   )
-  inspect(lines[0].split(",").count(), content="31")
-  inspect(lines[1].split(",").count(), content="31")
+  inspect(lines[0].split(",").count(), content="34")
+  inspect(lines[1].split(",").count(), content="34")
   inspect(lines[1].contains("high,low"), content="true")
 }
 

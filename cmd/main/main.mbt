@@ -1303,6 +1303,9 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
           psnr_avg: m.psnr_avg,
           psnr_min: m.psnr_min,
           psnr_max: m.psnr_max,
+          ssim_avg: m.ssim_avg,
+          ssim_min: m.ssim_min,
+          ssim_max: m.ssim_max,
           frames_compared: m.frames_compared,
           vmaf: match vmaf_score {
             Some(v) =>
@@ -1752,6 +1755,9 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
           psnr_avg: m.psnr_avg,
           psnr_min: m.psnr_min,
           psnr_max: m.psnr_max,
+          ssim_avg: m.ssim_avg,
+          ssim_min: m.ssim_min,
+          ssim_max: m.ssim_max,
           frames_compared: m.frames_compared,
           vmaf: match vmaf_score {
             Some(v) =>

@@ -141,17 +141,21 @@ pub fn VmafRun::finish(
     self.discard()
     return None
   }
-  Some(
-    @codec.run_vmaf_ffmpeg(
-      self.backend,
-      self.model,
-      self.ref_rgb,
-      self.dist_rgb,
-      width,
-      height,
-      fps,
-      frames,
-      self.log_path,
-    ),
+  let score = @codec.run_vmaf_ffmpeg(
+    self.backend,
+    self.model,
+    self.ref_rgb,
+    self.dist_rgb,
+    width,
+    height,
+    fps,
+    frames,
+    self.log_path,
   )
+  if score.frames != frames {
+    raise Failure::Failure(
+      "VMAF backend (\{self.backend}) scored \{score.frames} frames but \{frames} output/reference pairs were recorded",
+    )
+  }
+  Some(score)
 }

@@ -106,7 +106,7 @@ moon build --target native --release
 - 运行与硬件无关的单元测试：`src/core`、`src/codec`、`src/api`、`src/infer`、`src/onnx`、`cmd/main`、`cmd/wasm`；CUDA/WebGPU 真机测试不在托管 runner 上运行；
 - 构建 wasm 目标并执行 FR-26 验收（`tools/wasm_matrix.sh`，Node.js + `moonrun`），校验 wasm 产物与 native 输出逐字节一致；
 - 执行推理层验收 FR-20/21/22/23（`infer/onnx/precision/registry_matrix.sh`，纯 CPU 示例模型、零 GPU 依赖，合计约 2 秒）；
-- 安装 ffmpeg 后执行 FR-12/30/31/32/33/41/42/50/51/52/53 验收脚本（FR-41 在无 libvmaf 时自动使用 stub；FR-30~33 的显式 `--engine cuda` 用例在 runner 上走 FR-24 回退路径，断言的输出属性与引擎无关）；
+- 安装 ffmpeg 后执行 FR-12/30/31/32/33/40/41/42/50/51/52/53 验收脚本（FR-41 在无 libvmaf 时自动使用 stub；FR-30~33 的显式 `--engine cuda` 用例在 runner 上走 FR-24 回退路径，断言的输出属性与引擎无关）；
 - 失败时上传 `ci-diagnostics.txt`（git 状态、MoonBit/Node/ffmpeg 版本与 libvmaf 可用性、native/wasm 构建产物列表）。
 
 ## 用法
@@ -1194,11 +1194,11 @@ CLI 用法：
 
 ### 质量报告文件（FR-33）
 
-序列模式支持 `--report <file.json|file.csv>` 输出质量报告（格式跟随扩展名）：**配置**（model/engine/scale/sharpen/temporal/antiflicker/window/tile/batch/roi/quality + 视频模式的 fps/codec）、**耗时**（total_ms/frames/avg_ms/min_ms/max_ms/fps）与**指标（若计算）**——`--ref-dir <dir>` 提供参考帧目录时逐帧计算 PSNR（avg/min/max/frames_compared），未提供时 JSON 的 `metrics` 为 `null`、CSV 的 psnr 列留空。
+序列模式支持 `--report <file.json|file.csv>` 输出质量报告（格式跟随扩展名）：**配置**（model/engine/scale/sharpen/temporal/antiflicker/window/tile/batch/roi/quality + 视频模式的 fps/codec）、**耗时**（total_ms/frames/avg_ms/min_ms/max_ms/fps）与**指标（若计算）**——`--ref-dir <dir>` 提供参考帧目录时逐帧计算 PSNR 与 SSIM（`psnr_avg_db/psnr_min_db/psnr_max_db/ssim_avg/ssim_min/ssim_max/frames_compared`），未提供时 JSON 的 `metrics` 为 `null`、CSV 的指标列留空。
 
 - **参数校验**：report 扩展名非 .json/.csv 明确拒绝；`--ref-dir` 必须配合 `--report`（指标只写入报告）；ref 目录缺失、ref 帧尺寸与输出不符（报错含帧名上下文）明确报错；单帧模式给 `--report` 明确报错引导序列模式；
 - **PSNR 语义**：相同帧钳制在 99 dB 报告上限（JSON 保持有限数值）；有损参考帧场景 PSNR 落在现实范围（实测 28.1 dB）；
-- **JSON/CSV 内容对齐**：同一数据两种序列化——JSON 为 config/timing/metrics 三对象嵌套（metrics 空缺为 null），CSV 为单行扁平化（23 列表头 + 空列）。
+- **JSON/CSV 内容对齐**：同一数据两种序列化——JSON 为 config/timing/metrics 三对象嵌套（metrics 空缺为 null），CSV 为单行扁平化（32 列表头 + 空列）。
 
 CLI 用法：
 
@@ -1216,7 +1216,7 @@ JSON 报告示例（节选）：
 ```json
 {"config":{"model":"default","engine":"cuda","scale":2,...,"codec":"h264"},
  "timing":{"total_ms":3,"frames":4,"avg_ms":0,...,"fps":1333.3},
- "metrics":{"psnr_avg_db":28.1,"psnr_min_db":27.9,"psnr_max_db":28.4,"frames_compared":4}}
+ "metrics":{"psnr_avg_db":28.1,"psnr_min_db":27.9,"psnr_max_db":28.4,"ssim_avg":0.9639,"ssim_min":0.9581,"ssim_max":0.9698,"frames_compared":4}}
 ```
 
 验收脚本 `tools/report_matrix.sh` 实测：
@@ -1225,7 +1225,7 @@ JSON 报告示例（节选）：
 | --- | --- | --- |
 | R01 | JSON 报告三对象 + PSNR 指标（实测 28.1 dB） | PASS |
 | R02 | 无 --ref-dir → metrics 为 null | PASS |
-| R03 | CSV 表头 + 单行扁平化 + 空 psnr 列 | PASS |
+| R03 | CSV 表头 + 单行扁平化 + 空 psnr/ssim 列 | PASS |
 | R04 | config/timing 字段与 CLI 一致（cpu/scale 3） | PASS |
 | R05 | report 扩展名非法拒绝（r.txt） | PASS |
 | R06 | --ref-dir 无 --report 明确拒绝 | PASS |
@@ -1234,7 +1234,34 @@ JSON 报告示例（节选）：
 | R09 | 单帧模式拒绝 --report | PASS |
 | R10 | 回归：无 --report 的运行不受影响 | PASS |
 
-实测 **FR-33：10/10 通过**。单元测试覆盖：JSON 结构（含/无 metrics 的 null 语义）、CSV 扁平行（29 列表头 + 空列）、MetricsCollector 累计与 PSNR 上限钳制、ref 尺寸不符的明确报错。
+实测 **FR-33：10/10 通过**。单元测试覆盖：JSON 结构（含/无 metrics 的 null 语义）、CSV 扁平行（32 列表头 + 空列）、MetricsCollector 累计与 PSNR 上限钳制、ref 尺寸不符的明确报错。
+
+### 有 GT 指标：PSNR 与 SSIM（FR-40）
+
+`--ref-dir` 提供参考帧时，报告逐帧计算 PSNR 与 SSIM（`metrics.psnr_avg_db/psnr_min_db/psnr_max_db/ssim_avg/ssim_min/ssim_max/frames_compared`）：
+
+- **PSNR**：RGB 全像素 MSE → dB，相同帧钳制 99 dB 上限；
+- **SSIM**：自实现于 `src/core/metrics.mbt`——8x8 窗口在网格上对齐，尺寸非 8 倍数时用一个回退窗口覆盖尾部（尺寸小于 8 时整图作为单窗口），逐 RGB 通道、标准 C1=(0.01·255)² / C2=(0.03·255)² 稳定因子，全部窗口取均值作为单帧分数；报告同时给出帧间 `ssim_min/ssim_max`；定义与 ffmpeg `ssim` filter 在平面 RGB 上一致；
+- **交叉验证**（验收标准：与主流工具误差在可接受范围内）：`tools/metrics_matrix.sh` 对同一组输出/参考帧对用 ffmpeg `psnr`/`ssim` filter 逐帧计算取均值后与报告比对——8 的倍数尺寸实测 PSNR 误差 ~2.5e-07 dB（浮点舍入级）、SSIM 误差 ~0.0039（阈值 0.005）；非 8 倍数尺寸因尾部窗口重叠，SSIM 误差 ~0.011（阈值 0.02），PSNR 仍为浮点级；
+- **错误路径**：参考尺寸不符（含帧名与两侧分辨率上下文）、`--ref-dir` 无 `--report` 明确拒绝、无 `--ref-dir` 时 metrics 保持 null。
+
+```bash
+tools/metrics_matrix.sh   # FR-40 PSNR/SSIM 计算 + ffmpeg 交叉验证
+```
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| M01 | 端到端报告含 psnr_avg_db + ssim_avg（8 帧） | PASS |
+| M02 | PSNR vs ffmpeg（8 帧均值，≤0.05 dB） | PASS（diff ~2.5e-07） |
+| M03 | SSIM vs ffmpeg（8 帧均值，≤0.005） | PASS（diff ~0.0039） |
+| M04 | 指标范围合理（PSNR 10..90 dB、SSIM (0,1]） | PASS |
+| M05 | CSV 携带 ssim_avg/ssim_min/ssim_max 列（32 列） | PASS |
+| M06 | 参考尺寸不符明确报错 | PASS |
+| M07 | 无 --ref-dir → metrics null | PASS |
+| M08 | 4x4（小于一个窗口）仍能计算 SSIM | PASS |
+| M09 | 37x23 非 8 倍数尺寸尾部纳入 SSIM，PSNR/SSIM 与 ffmpeg 对齐 | PASS（PSNR 浮点级，SSIM diff ~0.011） |
+
+实测 **FR-40：9/9 通过**（约 2 秒）。单元测试：SSIM 相同图=1、不同图 <1、尺寸不符明确报错、小于一个窗口与尾部行列均参与计算。
 
 ### VMAF 质量评估（FR-41）
 
@@ -1242,7 +1269,7 @@ JSON 报告示例（节选）：
 
 - **参数**：`--vmaf`（开关）、`--vmaf-backend ffmpeg`（默认，当前唯一后端）、`--vmaf-model vmaf_v0.6.1`（默认）；`--vmaf` 必须配合 `--report` 与 `--ref-dir`，单独出现的 `--vmaf-backend/--vmaf-model` 明确拒绝；
 - **数据流**：运行中把每对“参考帧/输出帧”以 RGB24 追加到 `/tmp/moonvsr_vmaf_<ts>_*.rgb`，结束后一次调用 `ffmpeg ... -lavfi '[0:v][1:v]libvmaf=model=version=<model>:log_fmt=json:log_path=...'`，解析帧级 JSON 分数后删除临时流；参考帧尺寸沿用 FR-33 的“尺寸不符 + 帧名上下文”校验；
-- **报告字段**：JSON `config.vmaf`（`off`/`ffmpeg`）、`config.vmaf_model`，`metrics.vmaf`（`avg`/`min`/`max`/`frames`，未启用为 `null`）；CSV 在配置段追加 `vmaf_backend,vmaf_model`、在指标段追加 `vmaf_avg,vmaf_min,vmaf_max,vmaf_frames`，共 29 列；
+- **报告字段**：JSON `config.vmaf`（`off`/`ffmpeg`）、`config.vmaf_model`，`metrics.vmaf`（`avg`/`min`/`max`/`frames`，未启用为 `null`）；CSV 在配置段追加 `vmaf_backend,vmaf_model`、在指标段追加 `vmaf_avg,vmaf_min,vmaf_max,vmaf_frames`，共 32 列（含 FR-40 的 `ssim_avg/ssim_min/ssim_max`）；
 - **控制台**：`vmaf    : 88.5 avg / 87.0 min / 90.0 max over 4 frames (backend=ffmpeg model=vmaf_v0.6.1)`；`report` 行追加 ` | vmaf <avg> avg`；
 - **错误路径**：ffmpeg 不在 PATH、非法 backend/model、缺 `--report`/`--ref-dir`、后端非零退出（提示检查 libvmaf）均明确报错。
 
@@ -1273,7 +1300,7 @@ JSON 报告示例（节选）：
 | V01 | JSON 报告含 VMAF 分数 + 配置，PSNR 同时保留 | PASS |
 | V02 | 显式 `--vmaf-model` 写入报告，控制台输出 backend/model | PASS |
 | V03 | 未启用 `--vmaf` → `config.vmaf=off`、`metrics.vmaf=null` | PASS |
-| V04 | CSV 报告 vmaf 配置列 + 分数列（29 列） | PASS |
+| V04 | CSV 报告 vmaf 配置列 + 分数列（32 列） | PASS |
 | V05 | `--vmaf` 缺 `--report` 明确拒绝 | PASS |
 | V06 | `--vmaf` 缺 `--ref-dir` 明确拒绝 | PASS |
 | V07 | 非法 VMAF 后端明确拒绝（列出 available） | PASS |
@@ -1282,8 +1309,9 @@ JSON 报告示例（节选）：
 | V10 | ffmpeg 不在 PATH 明确报错 | PASS |
 | V11 | `--vmaf-model` 缺 `--vmaf` 明确拒绝 | PASS |
 | V12 | 回归：无 `--vmaf/--report` 的序列运行不受影响 | PASS |
+| V13 | 后端返回帧数与记录帧对数不一致明确报错（防静默丢帧） | PASS |
 
-实测 **FR-41：12/12 通过**（本机没有带 libvmaf 的 ffmpeg，脚本自动放置一个生成 libvmaf JSON 的 ffmpeg stub，验证帧对收集、分数解析、报告序列化与全部错误路径；真实 libvmaf 分数需在安装相应 ffmpeg 的环境复核）。单元测试覆盖：libvmaf 帧级 JSON 解析（avg/min/max）、VMAF 配置/分数在 JSON 与 CSV 中的序列化、模型名过滤器注入校验、RGB24 临时流追加写入。
+实测 **FR-41：13/13 通过**（本机没有带 libvmaf 的 ffmpeg，脚本自动放置一个生成 libvmaf JSON 的 ffmpeg stub，验证帧对收集、分数解析、报告序列化与全部错误路径；真实 libvmaf 分数需在安装相应 ffmpeg 的环境复核）。单元测试覆盖：libvmaf 帧级 JSON 解析（avg/min/max）、VMAF 配置/分数在 JSON 与 CSV 中的序列化、模型名过滤器注入校验、RGB24 临时流追加写入、后端帧数一致性校验。
 
 ### 无 GT 质量提示（FR-42）
 
@@ -1291,7 +1319,7 @@ JSON 报告示例（节选）：
 
 - **参数**：`--quality-hints`（开关），只要求 `--report`，不要求 `--ref-dir`（这正是无 GT 场景）；单帧模式、缺 `--report` 均明确拒绝；
 - **算法**：对每个输出帧在 luma 通道上计算（a）平均绝对拉普拉斯响应作为清晰度分数；（b）8×8 块边界平均梯度 / 块内平均梯度作为块效应（压缩伪影）分数；序列内取平均后分档为 `low`/`medium`/`high`；
-- **报告**：启用时 JSON 顶层增加 `hints`：`{"sharpness":"low|medium|high","compression_artifacts":"low|medium|high","summary":"..."}`；未启用时报告仍是 config/timing/metrics 三对象（FR-33 兼容），无参考时 `metrics` 仍为 `null`；CSV 启用时在末尾追加 `sharpness_hint,compression_artifacts_hint`（31 列），未启用仍为 29 列；
+- **报告**：启用时 JSON 顶层增加 `hints`：`{"sharpness":"low|medium|high","compression_artifacts":"low|medium|high","summary":"...","method":"advisory: ... (no ground truth)"}`（method 说明这是无 GT 的定性估计）；未启用时报告仍是 config/timing/metrics 三对象（FR-33 兼容），无参考时 `metrics` 仍为 `null`；CSV 启用时在末尾追加 `sharpness_hint,compression_artifacts_hint`（34 列），未启用为 32 列；
 - **控制台**：`hints   : sharpness=high, compression_artifacts=low (sharp detail; no obvious compression artifacts)`；`report` 行附带 hints 摘要；
 - **阈值（仅用于定性分档）**：清晰度 <8 low、<40 medium、其余 high；块效应 <1.3 low、<1.8 medium、其余 high；不同内容/分辨率下可按需调整。
 
@@ -1310,7 +1338,7 @@ JSON 报告示例（节选）：
 
 ```json
 {"config":{...},"timing":{...},"metrics":null,
- "hints":{"sharpness":"high","compression_artifacts":"low","summary":"sharp detail; no obvious compression artifacts"}}
+ "hints":{"sharpness":"high","compression_artifacts":"low","summary":"sharp detail; no obvious compression artifacts","method":"advisory: laplacian sharpness + 8x8 block-boundary ratio (no ground truth)"}}
 ```
 
 验收脚本 `tools/hints_matrix.sh`：
@@ -1322,13 +1350,14 @@ JSON 报告示例（节选）：
 | H03 | 平滑帧序列 → sharpness=low | PASS |
 | H04 | 带 8×8 块边界序列 → compression_artifacts=high | PASS |
 | H05 | 未启用 hints：JSON 顶层仍是 config/timing/metrics | PASS |
-| H06 | CSV 启用 hints：31 列且 hint 列有值 | PASS |
+| H06 | CSV 启用 hints：34 列且 hint 列有值 | PASS |
 | H07 | `--quality-hints` 缺 `--report` 明确拒绝 | PASS |
 | H08 | 单帧模式拒绝 `--quality-hints` | PASS |
 | H09 | 与 `--ref-dir` 共存：hints 与 PSNR 同时写入 | PASS |
-| H10 | 未启用 hints 的 CSV 仍为 29 列 | PASS |
+| H10 | 未启用 hints 的 CSV 为 32 列 | PASS |
+| H11 | hints JSON 带 advisory method 说明（无 GT 定性） | PASS |
 
-实测 **FR-42：10/10 通过**（用高清晰棋盘、平滑渐变、8×8 块边界合成帧验证清晰度/压缩伪影分档，以及 JSON/CSV 序列化与错误路径）。单元测试覆盖：清晰度/块效应分数可区分合成帧、分档阈值、hints 序列化（启用/未启用）、`--quality-hints` 需要 `--report`。
+实测 **FR-42：11/11 通过**（用高清晰棋盘、平滑渐变、8×8 块边界合成帧验证清晰度/压缩伪影分档，以及 JSON/CSV 序列化与错误路径）。单元测试覆盖：清晰度/块效应分数可区分合成帧、分档阈值、hints 序列化（启用/未启用，含 advisory method）、`--quality-hints` 需要 `--report`。
 
 ### CLI 工具（FR-50）
 

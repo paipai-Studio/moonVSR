@@ -50,3 +50,21 @@ test "fr42 hint summary is descriptive, not a verdict" {
   inspect(soft.contains("soft/blurred detail"), content="true")
   inspect(soft.contains("visible block/compression artifacts"), content="true")
 }
+
+///|
+test "fr42 quality_scores matches the single-metric helpers" {
+  let img = Image::blank(24, 20)
+  for y in 0..<20 {
+    for x in 0..<24 {
+      img.set_rgb(x, y, x * 9 % 256, y * 11 % 256, (x * y) % 256)
+    }
+  }
+  let (sharp, block) = quality_scores(img)
+  inspect(sharp == sharpness_score(img), content="true")
+  inspect(block == blockiness_score(img), content="true")
+  // images below the hint minimums keep their documented defaults
+  let tiny = Image::blank(10, 10)
+  let (tiny_sharp, tiny_block) = quality_scores(tiny)
+  inspect(tiny_sharp == 0.0, content="true")
+  inspect(tiny_block == 1.0, content="true")
+}

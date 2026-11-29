@@ -4,7 +4,7 @@
 #   V01  --vmaf 端到端：JSON 报告含 VMAF 分数与配置，PSNR 仍保留
 #   V02  显式 --vmaf-model 写入报告，控制台输出后端/模型
 #   V03  未启用 --vmaf：config.vmaf=off，metrics.vmaf 为 null
-#   V04  CSV 报告：vmaf 配置列 + 分数列，29 列扁平化
+#   V04  CSV 报告：vmaf 配置列 + 分数列，30 列扁平化（含 FR-40 ssim_avg）
 #   V05  --vmaf 缺 --report 明确拒绝
 #   V06  --vmaf 缺 --ref-dir 明确拒绝
 #   V07  非法 VMAF 后端明确拒绝（available: ffmpeg）
@@ -13,6 +13,7 @@
 #   V10  ffmpeg 不在 PATH 时明确报错
 #   V11  --vmaf-model 缺 --vmaf 明确拒绝
 #   V12  回归：无 --vmaf/--report 的序列运行不受影响
+#   V13  后端返回帧数与记录的帧对数不一致 → 明确报错（防静默丢帧）
 #
 #   当 PATH 中没有带 libvmaf 的 ffmpeg 时，脚本放置一个生成 libvmaf JSON
 #   的 ffmpeg stub，用于验证参数校验、帧对收集、报告序列化与错误路径；
@@ -22,9 +23,16 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${MOONVSR_BIN:-$ROOT/_build/native/release/build/cmd/main/main.exe}"
-if [ ! -x "$BIN" ]; then
-  BIN="$ROOT/_build/native/debug/build/cmd/main/main.exe"
+RELEASE="$ROOT/_build/native/release/build/cmd/main/main.exe"
+DEBUG="$ROOT/_build/native/debug/build/cmd/main/main.exe"
+BIN="${MOONVSR_BIN:-}"
+if [ -z "$BIN" ]; then
+  # use the newer artifact so a stale release build cannot mask debug changes
+  if [ -x "$DEBUG" ] && { [ ! -x "$RELEASE" ] || [ "$DEBUG" -nt "$RELEASE" ]; }; then
+    BIN="$DEBUG"
+  else
+    BIN="$RELEASE"
+  fi
 fi
 if [ ! -x "$BIN" ]; then
   echo "moonVSR binary not found. Run: moon build --target native" >&2
@@ -126,6 +134,8 @@ if size and inputs:
     except OSError:
         frames = 1
 scores = [90.0 - j for j in range(frames)]
+if os.environ.get("MOONVSR_VMAF_STUB_DROP"):
+    scores = scores[:-1]
 data = {
     "version": "stub",
     "frames": [{"frameNum": j, "metrics": {"vmaf": s}} for j, s in enumerate(scores)],
@@ -173,6 +183,7 @@ v = r['metrics']['vmaf']
 assert v is not None and v['frames'] == 4, v
 assert 0.0 <= v['avg'] <= 100.0, v
 assert r['metrics']['psnr_avg_db'] > 0
+assert 0.0 < r['metrics']['ssim_avg'] <= 1.0, r['metrics']
 "; then
   VMAF_AVG="$(python3 -c "import json; print(json.load(open('$WORK/v1.json'))['metrics']['vmaf']['avg'])")"
   report_pass V01 "json vmaf score + config + psnr" "PASS (vmaf_avg=${VMAF_AVG})"
@@ -209,6 +220,7 @@ assert r['config']['vmaf'] == 'off', r['config']
 assert r['config']['vmaf_model'] == '', r['config']
 assert r['metrics']['vmaf'] is None
 assert r['metrics']['psnr_avg_db'] > 0
+assert 0.0 < r['metrics']['ssim_avg'] <= 1.0, r['metrics']
 "; then
   report_pass V03 "vmaf off by default" "PASS (config off, metrics.vmaf null)"
 else
@@ -228,14 +240,14 @@ assert header.startswith('model,engine,scale,')
 for col in ('vmaf_backend', 'vmaf_model', 'vmaf_avg', 'vmaf_min', 'vmaf_max', 'vmaf_frames'):
     assert col in header, col
 cells = row.split(',')
-assert len(cells) == 29, len(cells)
+assert len(cells) == 32, len(cells)
 h = header.split(',')
 assert cells[h.index('vmaf_backend')] == 'ffmpeg'
 assert cells[h.index('vmaf_model')] == 'vmaf_v0.6.1'
 assert cells[h.index('vmaf_frames')] == '4'
 assert cells[h.index('vmaf_avg')] != ''
 "; then
-  report_pass V04 "csv vmaf config + score columns" "PASS (29 columns)"
+  report_pass V04 "csv vmaf config + score columns" "PASS (32 columns)"
 else
   report_fail V04 "csv vmaf config + score columns" "FAIL ($(tail -1 "$LOG"))"
 fi
@@ -341,6 +353,23 @@ if "$BIN" upscale --in-dir "$SEQ/in" --out-dir "$WORK/out12" --engine cpu --quie
   report_pass V12 "runs without vmaf unaffected" "PASS (4 frames, no vmaf line)"
 else
   report_fail V12 "runs without vmaf unaffected" "FAIL ($(tail -1 "$LOG"))"
+fi
+
+# V13: backend frame count mismatch is rejected instead of silently reported
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/v13.txt"
+if [ "$VMAF_REAL" -eq 0 ]; then
+  if MOONVSR_VMAF_STUB_DROP=1 "$BIN" upscale --in-dir "$SEQ/in" \
+        --out-dir "$WORK/out13" --engine cpu --report "$WORK/v13.json" \
+        --ref-dir "$SEQ/refs" --vmaf --quiet > "$LOG" 2>&1; then
+    report_fail V13 "vmaf frame count mismatch rejected" "FAIL (accepted)"
+  elif grep -Fq "scored 3 frames but 4 output/reference pairs were recorded" "$LOG"; then
+    report_pass V13 "vmaf frame count mismatch rejected" "PASS (explicit frame mismatch)"
+  else
+    report_fail V13 "vmaf frame count mismatch rejected" "FAIL (wrong rejection)"
+  fi
+else
+  report_skip V13 "vmaf frame count mismatch rejected" "SKIP (real backend)"
 fi
 
 echo "-----------------------------------------------------------------------------------------------"

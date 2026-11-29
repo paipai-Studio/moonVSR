@@ -6,19 +6,27 @@
 #   H03  平滑帧序列 → sharpness=low
 #   H04  带 8x8 块边界的帧序列 → compression_artifacts=high
 #   H05  未启用 hints：JSON 顶层不出现 hints 键（FR-33 兼容）
-#   H06  CSV 启用 hints：31 列，hint 列有值
+#   H06  CSV 启用 hints：34 列，hint 列有值
 #   H07  --quality-hints 缺 --report 明确拒绝
 #   H08  单帧模式拒绝 --quality-hints
 #   H09  与 --ref-dir 共存：hints 与 PSNR metrics 同时写入
-#   H10  未启用 hints 的 CSV 仍为 29 列（FR-33/FR-41 兼容）
+#   H10  未启用 hints 的 CSV 仍为 32 列（FR-33/FR-40/FR-41 兼容）
+#   H11  hints JSON 带 advisory method 说明（定性、无 GT）
 #
 #   tools/hints_matrix.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${MOONVSR_BIN:-$ROOT/_build/native/release/build/cmd/main/main.exe}"
-if [ ! -x "$BIN" ]; then
-  BIN="$ROOT/_build/native/debug/build/cmd/main/main.exe"
+RELEASE="$ROOT/_build/native/release/build/cmd/main/main.exe"
+DEBUG="$ROOT/_build/native/debug/build/cmd/main/main.exe"
+BIN="${MOONVSR_BIN:-}"
+if [ -z "$BIN" ]; then
+  # use the newer artifact so a stale release build cannot mask debug changes
+  if [ -x "$DEBUG" ] && { [ ! -x "$RELEASE" ] || [ "$DEBUG" -nt "$RELEASE" ]; }; then
+    BIN="$DEBUG"
+  else
+    BIN="$RELEASE"
+  fi
 fi
 if [ ! -x "$BIN" ]; then
   echo "moonVSR binary not found. Run: moon build --target native" >&2
@@ -157,7 +165,7 @@ else
   report_fail H05 "hints disabled -> no hints key" "FAIL ($(tail -1 "$LOG"))"
 fi
 
-# H06: CSV with hints -> 31 columns and populated hint cells
+# H06: CSV with hints -> 34 columns and populated hint cells
 TOTAL=$((TOTAL + 1))
 LOG="$WORK/h06.txt"
 if "$BIN" upscale --in-dir "$SEQ/smooth" --out-dir "$WORK/out6" $COMMON \
@@ -168,12 +176,12 @@ assert len(lines) == 2, lines
 header, row = lines
 assert 'sharpness_hint,compression_artifacts_hint' in header, header
 cells = row.split(',')
-assert len(cells) == 31, len(cells)
+assert len(cells) == 34, len(cells)
 h = header.split(',')
 assert cells[h.index('sharpness_hint')] == 'low'
 assert cells[h.index('compression_artifacts_hint')] == 'low'
 "; then
-  report_pass H06 "csv hints columns populated" "PASS (31 columns)"
+  report_pass H06 "csv hints columns populated" "PASS (34 columns)"
 else
   report_fail H06 "csv hints columns populated" "FAIL ($(tail -1 "$LOG"))"
 fi
@@ -218,20 +226,37 @@ else
   report_fail H09 "hints coexist with psnr metrics" "FAIL ($(tail -1 "$LOG"))"
 fi
 
-# H10: CSV without hints stays at 29 columns
+# H10: CSV without hints stays at 32 columns
 TOTAL=$((TOTAL + 1))
 LOG="$WORK/h10.txt"
 if "$BIN" upscale --in-dir "$SEQ/smooth" --out-dir "$WORK/out10" $COMMON \
       --report "$WORK/h10.csv" > "$LOG" 2>&1 \
     && python3 -c "
 lines = open('$WORK/h10.csv').read().strip().split('\n')
-assert len(lines[0].split(',')) == 29, len(lines[0].split(','))
-assert len(lines[1].split(',')) == 29, len(lines[1].split(','))
+assert len(lines[0].split(',')) == 32, len(lines[0].split(','))
+assert len(lines[1].split(',')) == 32, len(lines[1].split(','))
 assert 'sharpness_hint' not in lines[0]
 "; then
-  report_pass H10 "csv without hints stays 29 columns" "PASS (FR-33 compatible)"
+  report_pass H10 "csv without hints stays 32 columns" "PASS (FR-33/FR-40/FR-41 compatible)"
 else
-  report_fail H10 "csv without hints stays 29 columns" "FAIL ($(tail -1 "$LOG"))"
+  report_fail H10 "csv without hints stays 32 columns" "FAIL ($(tail -1 "$LOG"))"
+fi
+
+# H11: hints JSON advertises its advisory, no-ground-truth method
+TOTAL=$((TOTAL + 1))
+LOG="$WORK/h11.txt"
+if "$BIN" upscale --in-dir "$SEQ/smooth" --out-dir "$WORK/out11" $COMMON \
+      --report "$WORK/h11.json" --quality-hints > "$LOG" 2>&1 \
+    && python3 -c "
+import json
+h = json.load(open('$WORK/h11.json'))['hints']
+m = h.get('method', '')
+assert m.startswith('advisory:'), h
+assert 'no ground truth' in m, m
+"; then
+  report_pass H11 "hints expose advisory method" "PASS (advisory method text)"
+else
+  report_fail H11 "hints expose advisory method" "FAIL ($(tail -1 "$LOG"))"
 fi
 
 echo "-----------------------------------------------------------------------------------------------"

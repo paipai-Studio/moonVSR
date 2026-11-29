@@ -146,8 +146,9 @@ assert header.startswith('model,engine,scale,') and 'psnr_avg_db' in header
 cells = row.split(',')
 assert len(cells) == len(header.split(','))
 assert cells[0] == 'default' and cells[1] == 'cuda'
-# no reference -> the four psnr columns stay empty (the last four fields)
-assert cells[-4:] == ['', '', '', ''], cells[-4:]
+# no reference -> every psnr/ssim metric column stays empty
+h = header.split(',')
+assert all(c == '' for c in cells[h.index('psnr_avg_db'):h.index('frames_compared')]), cells
 "; then
   report_pass R03 "csv report flattened row" "PASS (header + row, empty psnr)"
 else
