@@ -30,6 +30,8 @@ src/core/       纯 MoonBit 算法库（无 GPU 依赖）
   lanczos.mbt   Lanczos3 核
   resample.mbt  CPU 参考实现：上采样 / 锐化 / 时序融合
   metrics.mbt   PSNR / 最大绝对误差
+  raw.mbt       原始 YUV/RGB 帧输入与色彩矩阵（FR-03）
+  cpu_upscaler.mbt  纯 CPU 后端，后端回退链终点（FR-24）
   quality_hints.mbt  无参考清晰度 / 压缩伪影定性提示（FR-42）
 src/cuda/       CUDA 后端
   vsr_cuda_bridge.c  dlopen 运行时加载，缺少 CUDA 不影响启动
@@ -47,12 +49,15 @@ src/infer/      统一推理适配接口（FR-20/22）
   precision.mbt     FP32/FP16/INT8 精度模式与量化模拟（FR-22）
   sample_model.mbt  示例 CPU 模型（JSON 权重，双线性 + 3x3 卷积）
   bridge.mbt        Image ↔ Tensor 桥接与单帧端到端驱动
+  registry.mbt      本地模型注册表：注册/解析 + manifest 与 SHA-256 完整性校验（FR-23）
+  sha256.mbt        SHA-256（FIPS 180-4，注册表文件完整性校验用）
 src/onnx/       ONNX 模型加载（FR-21）
   proto.mbt         最小 protobuf wire-format 读写器
   model.mbt         ModelProto 解析 + 版本号/shape 自动校验
   adapter.mbt       OnnxAdapter（统一接口实现）+ NCHW 桥接
 src/codec/      视频编码 / 质量后端
   encoder.mbt       ffmpeg 编码、码控与音轨封装（FR-30/31/32）
+  ffmpeg_encoder.c  ffmpeg 编码桥：popen 流式喂帧，H.264/H.265 封装（FR-30）
   vmaf.mbt          VMAF 后端编排、libvmaf JSON 解析（FR-41）
   vmaf_bridge.c     临时 RGB24 流写入 / 后端命令执行（FR-41）
 src/api/        可选本地 HTTP API（FR-53）
@@ -61,6 +66,7 @@ src/api/        可选本地 HTTP API（FR-53）
   openapi.mbt       OpenAPI 3.0 文档
 cmd/api/        本地 HTTP API 可执行入口（moonbit-vsr-api）
 cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 按格式分发到适配器）
+cmd/wasm/       Wasm 精简管线入口（FR-26）
 docs/http_api.md  本地 HTTP API 接口文档
 tools/          demo、视频管线、运行监控、各 FR 验收矩阵脚本
 fixtures/       测试样本（fixtures/models/ 为 FR-20/21/22 示例模型文件）

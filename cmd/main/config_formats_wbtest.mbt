@@ -18,10 +18,10 @@ test "json config parses scalars and nested overrides (FR-51)" {
   let text =
     "{\"scale\":2,\"sharpen\":0.4,\"antiflicker\":false,\"pipeline\":{\"scale\":3,\"engine\":\"cpu\"}}"
   let pairs = parse_json_config(text, "pipeline.json")
-  inspect(config_pair_value(pairs, "scale"), content="Some(3)")
-  inspect(config_pair_value(pairs, "sharpen"), content="Some(0.4)")
-  inspect(config_pair_value(pairs, "antiflicker"), content="Some(off)")
-  inspect(config_pair_value(pairs, "engine"), content="Some(cpu)")
+  inspect(config_pair_value(pairs, "scale") == Some("3"), content="true")
+  inspect(config_pair_value(pairs, "sharpen") == Some("0.4"), content="true")
+  inspect(config_pair_value(pairs, "antiflicker") == Some("off"), content="true")
+  inspect(config_pair_value(pairs, "engine") == Some("cpu"), content="true")
 }
 
 ///|
@@ -54,11 +54,11 @@ test "yaml config supports comments, quotes and a nested section (FR-51)" {
   let text =
     "# FR-51 config\nengine: cpu\nscale: 2\nantiflicker: \"off\"  # inline\npipeline:\n  scale: 3\n  sharpen: 0.25\nroi: 'off'\n"
   let pairs = parse_yaml_config(text, "pipeline.yaml")
-  inspect(config_pair_value(pairs, "engine"), content="Some(cpu)")
-  inspect(config_pair_value(pairs, "scale"), content="Some(3)")
-  inspect(config_pair_value(pairs, "sharpen"), content="Some(0.25)")
-  inspect(config_pair_value(pairs, "antiflicker"), content="Some(off)")
-  inspect(config_pair_value(pairs, "roi"), content="Some(off)")
+  inspect(config_pair_value(pairs, "engine") == Some("cpu"), content="true")
+  inspect(config_pair_value(pairs, "scale") == Some("3"), content="true")
+  inspect(config_pair_value(pairs, "sharpen") == Some("0.25"), content="true")
+  inspect(config_pair_value(pairs, "antiflicker") == Some("off"), content="true")
+  inspect(config_pair_value(pairs, "roi") == Some("off"), content="true")
 }
 
 ///|

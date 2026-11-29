@@ -1159,8 +1159,8 @@ test "quality report includes vmaf score and config (FR-41)" {
     lines[0].contains("vmaf_avg,vmaf_min,vmaf_max,vmaf_frames"),
     content="true",
   )
-  inspect(lines[0].split(",").length(), content="29")
-  inspect(lines[1].split(",").length(), content="29")
+  inspect(lines[0].split(",").count(), content="29")
+  inspect(lines[1].split(",").count(), content="29")
   inspect(lines[1].contains("vmaf_v0.6.1"), content="true")
   inspect(lines[1].contains("88.5"), content="true")
 }
@@ -1244,7 +1244,7 @@ test "quality report serializes hints only when enabled (FR-42)" {
   }
   inspect(base.to_json().stringify().contains("\"hints\""), content="false")
   inspect(
-    base.to_csv().split("\n").to_array()[0].split(",").length(),
+    base.to_csv().split("\n").to_array()[0].split(",").count(),
     content="29",
   )
   let hinted = QualityReport::{
@@ -1271,8 +1271,8 @@ test "quality report serializes hints only when enabled (FR-42)" {
     lines[0].contains("sharpness_hint,compression_artifacts_hint"),
     content="true",
   )
-  inspect(lines[0].split(",").length(), content="31")
-  inspect(lines[1].split(",").length(), content="31")
+  inspect(lines[0].split(",").count(), content="31")
+  inspect(lines[1].split(",").count(), content="31")
   inspect(lines[1].contains("high,low"), content="true")
 }
 

@@ -3,18 +3,18 @@ test "parse single-frame job request (FR-53)" {
   let request = parse_job_request(
     "{\"input\":\"/tmp/in.ppm\",\"model\":\"fast\",\"scale\":2,\"engine\":\"cpu\",\"log_level\":\"debug\"}",
   )
-  inspect(request.input, content="Some(/tmp/in.ppm)")
-  inspect(request.input_dir, content="None")
-  inspect(request.model, content="Some(fast)")
-  inspect(request.scale, content="Some(2)")
-  inspect(request.engine, content="Some(cpu)")
-  inspect(request.log_level, content="Some(debug)")
+  inspect(request.input == Some("/tmp/in.ppm"), content="true")
+  inspect(request.input_dir is None, content="true")
+  inspect(request.model == Some("fast"), content="true")
+  inspect(request.scale == Some(2), content="true")
+  inspect(request.engine == Some("cpu"), content="true")
+  inspect(request.log_level == Some("debug"), content="true")
 }
 
 ///|
 test "parse sequence request and reject invalid combinations (FR-53)" {
   let request = parse_job_request("{\"input_dir\":\"/tmp/frames\"}")
-  inspect(request.input_dir, content="Some(/tmp/frames)")
+  inspect(request.input_dir == Some("/tmp/frames"), content="true")
   let both = try {
     ignore(
       parse_job_request("{\"input\":\"/tmp/in.ppm\",\"input_dir\":\"/tmp/frames\"}"),

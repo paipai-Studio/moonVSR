@@ -3,5 +3,4 @@ import {
   "moonbitlang/x/fs",
   "moonbitlang/core/json",
   "moonbitlang/core/encoding/utf8",
-  "moonbitlang/core/env",
 }

@@ -158,8 +158,8 @@ fn yaml_split_kv(
       "\{source}:\{lineno}: invalid YAML config line (expected key: value)",
     )
   }
-  let key = @utf8.decode_lossy(bytes[:colon]).trim_space().to_owned()
-  let value = @utf8.decode_lossy(bytes[colon + 1:]).trim_space().to_owned()
+  let key = @utf8.decode_lossy(bytes[:colon]).trim().to_owned()
+  let value = @utf8.decode_lossy(bytes[colon + 1:]).trim().to_owned()
   if key == "" {
     raise Failure::Failure("\{source}:\{lineno}: empty YAML config key")
   }
@@ -177,13 +177,13 @@ pub fn parse_yaml_config(
   for raw_line in text.split("\n") {
     lineno = lineno + 1
     let line = yaml_strip_comment(raw_line.to_owned())
-    let trimmed = line.trim_space().to_owned()
+    let trimmed = line.trim().to_owned()
     if trimmed == "" {
       continue
     }
     let indent = yaml_indent(line)
     if trimmed.has_suffix(":") {
-      let section = trimmed[:trimmed.length() - 1].trim_space().to_owned()
+      let section = trimmed[:trimmed.length() - 1].trim().to_owned()
       if section == "pipeline" || section == "config" {
         in_section = true
         continue

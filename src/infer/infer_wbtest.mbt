@@ -455,8 +455,16 @@ test "sha256 digest is content-sensitive (FR-23)" {
 
 ///|
 test "model registry register/resolve/verify lifecycle (FR-23)" {
-  // unique directory per run: the test relies on a fresh manifest
-  let dir = "/tmp/vsr_fr23_reg_\{@env.now()}"
+  // fixed directory, cleaned before the run so the manifest starts fresh
+  let dir = "/tmp/vsr_fr23_reg"
+  for name in ["manifest.json", "m_a@1.json", "m_b@2.onnx"] {
+    let _ = try {
+      @fs.remove_file(dir + "/" + name)
+      true
+    } catch {
+      _ => true
+    }
+  }
   let _ = try {
     @fs.create_dir(dir)
     true

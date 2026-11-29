@@ -203,7 +203,7 @@ fn read_file_tail(path : String, max_bytes : Int64) -> String {
   if used <= 0 {
     return ""
   }
-  @utf8.decode_lossy(Bytes::from_fixedarray(buf, len=used))
+  @utf8.decode_lossy(Bytes::from_array(buf.clamped_view(end=used)))
 }
 
 ///|

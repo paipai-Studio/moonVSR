@@ -235,7 +235,7 @@ pub fn parse_last_progress(text : String) -> JobProgress? {
   let mut i = lines.length()
   while i > 0 {
     i = i - 1
-    let line = lines[i].trim_space().to_owned()
+    let line = lines[i].trim().to_owned()
     if !line.has_prefix("{") {
       continue
     }

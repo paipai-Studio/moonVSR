@@ -4,10 +4,10 @@ test "flag_value parses wasm cli flags (FR-26)" {
     "wasm.wasm", "model.json", "--in-dir", "frames", "--out-dir", "out",
     "--precision", "int8",
   ]
-  inspect(flag_value(args, "--in-dir"), content="Some(frames)")
-  inspect(flag_value(args, "--out-dir"), content="Some(out)")
-  inspect(flag_value(args, "--precision"), content="Some(int8)")
-  inspect(flag_value(args, "--missing"), content="None")
+  inspect(flag_value(args, "--in-dir") == Some("frames"), content="true")
+  inspect(flag_value(args, "--out-dir") == Some("out"), content="true")
+  inspect(flag_value(args, "--precision") == Some("int8"), content="true")
+  inspect(flag_value(args, "--missing") is None, content="true")
 }
 
 ///|
