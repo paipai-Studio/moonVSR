@@ -9,17 +9,20 @@
 #   tools/codec_matrix.sh
 #   tools/codec_matrix.sh --decode-only
 #   tools/codec_matrix.sh --seconds 3
+#   tools/codec_matrix.sh --regen        # 忽略缓存，强制重新生成样本
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SAMPLES="$ROOT/fixtures/codecs"
 DURATION=10
 DECODE_ONLY=0
+REGEN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --decode-only) DECODE_ONLY=1; shift ;;
     --seconds) DURATION="$2"; shift 2 ;;
+    --regen) REGEN=1; shift ;;
     -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -72,6 +75,18 @@ decode_check() {
   fi
 }
 
+sample_matches() { # 全参数校验：与期望生成参数完全一致才允许复用缓存
+  local f="$1" want_codec="$2"
+  [ -s "$f" ] || return 1
+  [ "$(probed "$f" codec)" = "$want_codec" ] || return 1
+  [ "$(probed "$f" width)" = "$GEN_W" ] || return 1
+  [ "$(probed "$f" height)" = "$GEN_H" ] || return 1
+  [ "$(probed "$f" fps)" = "$GEN_FPS" ] || return 1
+  [ "$(probed "$f" pix_fmt)" = "$GEN_PIX" ] || return 1
+  [ "$(probed "$f" frames)" = "$GEN_FRAMES" ] || return 1
+  return 0
+}
+
 printf '%-6s %-14s %-24s %-24s %-7s %-8s\n' "codec" "file" "expected (WxH fps pix frames)" "probed" "decode" "upscale"
 echo "--------------------------------------------------------------------------------------------------"
 
@@ -83,10 +98,20 @@ run_case() {
   TOTAL=$((TOTAL + 1))
   CASE_DETAILS=()
 
-  if ! gen "$sample" "$@"; then
-    printf '%-6s %-14s %s\n' "$id" "$(basename "$sample")" "GEN FAILED"
-    FAILED=$((FAILED + 1)); FAIL_LIST+=("$id:generate"); return
+  local cached=0
+  if [ "$REGEN" = "0" ] && sample_matches "$sample" "$expect_codec"; then
+    cached=1
+    echo "[cache] reuse $sample" >&2
+  else
+    rm -f "$sample"
+    if ! gen "$sample" "$@"; then
+      rm -f "$sample"
+      printf '%-6s %-14s %s\n' "$id" "$(basename "$sample")" "GEN FAILED"
+      FAILED=$((FAILED + 1)); FAIL_LIST+=("$id:generate"); return
+    fi
   fi
+  local cache_txt=""
+  [ "$cached" = "1" ] && cache_txt="(cached)"
 
   local p_codec p_w p_h p_fps p_pix p_frames p_dur
   p_codec="$(probed "$sample" codec)"
@@ -128,11 +153,11 @@ run_case() {
     FAIL_LIST+=("$id: $detail")
   fi
 
-  printf '%-6s %-14s %-24s %-24s %-7s %-8s\n' \
+  printf '%-6s %-14s %-24s %-24s %-7s %-8s %s\n' \
     "$id" "$(basename "$sample")" \
     "${GEN_W}x${GEN_H} ${GEN_FPS} ${GEN_PIX} ${GEN_FRAMES}f" \
     "${p_w}x${p_h} ${p_fps} ${p_pix} ${p_frames}f" \
-    "$dec" "$up_txt"
+    "$dec" "$up_txt" "$cache_txt"
 }
 
 echo "[gen+check] ${DURATION}s samples -> $SAMPLES"

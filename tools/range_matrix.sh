@@ -9,17 +9,20 @@
 #
 #   tools/range_matrix.sh
 #   tools/range_matrix.sh --frames 300   # 调整源帧数（调试）
+#   tools/range_matrix.sh --regen        # 忽略缓存，强制重新生成源视频
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SAMPLES="$ROOT/fixtures/range"
 VERIFY_RANGE="$ROOT/tools/lib/verify_range.py"
 TOTAL_FRAMES=300
+REGEN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --frames) TOTAL_FRAMES="$2"; shift 2 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    --regen) REGEN=1; shift ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -36,9 +39,28 @@ W=320
 H=180
 FPS=30
 
-echo "[gen] ${TOTAL_FRAMES} frames with index markers -> $SRC"
-mkdir -p "$WORK/ref"
-python3 - "$WORK/ref" "$W" "$H" "$TOTAL_FRAMES" <<'PYEOF'
+src_matches() {
+  [ -s "$SRC" ] || return 1
+  local n w h
+  n="$(ffprobe -v error -select_streams v:0 -count_frames \
+    -show_entries stream=nb_read_frames -of default=nw=1:nk=1 "$SRC" 2>/dev/null | head -1)"
+  [ "$n" = "$TOTAL_FRAMES" ] || return 1
+  w="$(ffprobe -v error -select_streams v:0 -show_entries stream=width \
+    -of default=nw=1:nk=1 "$SRC" 2>/dev/null | head -1)"
+  [ "$w" = "$W" ] || return 1
+  h="$(ffprobe -v error -select_streams v:0 -show_entries stream=height \
+    -of default=nw=1:nk=1 "$SRC" 2>/dev/null | head -1)"
+  [ "$h" = "$H" ] || return 1
+  return 0
+}
+
+if [ "$REGEN" = "0" ] && src_matches; then
+  echo "[cache] reuse $SRC ($TOTAL_FRAMES frames, ${W}x${H})"
+else
+  echo "[gen] ${TOTAL_FRAMES} frames with index markers -> $SRC"
+  rm -f "$SRC"
+  mkdir -p "$WORK/ref"
+  python3 - "$WORK/ref" "$W" "$H" "$TOTAL_FRAMES" <<'PYEOF'
 import os
 import sys
 
@@ -59,8 +81,10 @@ for i in range(N):
     with open(os.path.join(out, f"ref_{i:06d}.ppm"), "wb") as f:
         f.write(b"P6\n%d %d\n255\n" % (W, H) + bytes(buf))
 PYEOF
-ffmpeg -v error -y -framerate "$FPS" -i "$WORK/ref/ref_%06d.ppm" \
-  -fps_mode passthrough -c:v libx264 -crf 0 -pix_fmt yuv420p "$SRC"
+  ffmpeg -v error -y -framerate "$FPS" -i "$WORK/ref/ref_%06d.ppm" \
+    -fps_mode passthrough -c:v libx264 -crf 0 -pix_fmt yuv420p "$SRC" \
+    || { rm -f "$SRC"; echo "failed to encode source video" >&2; exit 1; }
+fi
 
 TOTAL=0
 PASSED=0

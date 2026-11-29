@@ -45,24 +45,49 @@ gen_sample() { # name trc x265_extra
     "$SAMPLES/$1"
 }
 
-if [ ! -f "$SAMPLES/sample_hdr10.mp4" ] || [ "$FORCE" = "1" ]; then
+sample_ok() { # 已有样本可完整解码且无错误输出才允许复用
+  local f="$1" err="$WORK/hdr_check.err"
+  [ -s "$f" ] || return 1
+  ffmpeg -v error -i "$f" -f null - 2>"$err" || return 1
+  [ -s "$err" ] && return 1
+  return 0
+}
+
+ensure_sample() { # file
+  local f="$SAMPLES/$1"
+  if [ "$FORCE" = "1" ] || ! sample_ok "$f"; then
+    return 1
+  fi
+  echo "[cache] reuse $f" >&2
+  return 0
+}
+
+if ! ensure_sample sample_hdr10.mp4; then
   echo "[gen] HDR10 sample (PQ + mastering display + CLL) ..."
+  rm -f "$SAMPLES/sample_hdr10.mp4"
   gen_sample sample_hdr10.mp4 smpte2084 \
-    "master-display=G(13250,34500)B(16000,54000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400"
+    "master-display=G(13250,34500)B(16000,54000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400" \
+    || { rm -f "$SAMPLES/sample_hdr10.mp4"; echo "failed to generate sample_hdr10.mp4" >&2; exit 1; }
 fi
-if [ ! -f "$SAMPLES/sample_hlg.mp4" ] || [ "$FORCE" = "1" ]; then
+if ! ensure_sample sample_hlg.mp4; then
   echo "[gen] HLG sample (arib-std-b67 + CLL) ..."
-  gen_sample sample_hlg.mp4 arib-std-b67 "max-cll=300,100"
+  rm -f "$SAMPLES/sample_hlg.mp4"
+  gen_sample sample_hlg.mp4 arib-std-b67 "max-cll=300,100" \
+    || { rm -f "$SAMPLES/sample_hlg.mp4"; echo "failed to generate sample_hlg.mp4" >&2; exit 1; }
 fi
-if [ ! -f "$SAMPLES/sample_dv.mp4" ] || [ "$FORCE" = "1" ]; then
+if ! ensure_sample sample_dv.mp4; then
   echo "[gen] Dolby Vision tag sample (dvh1, no RPU) ..."
-  ffmpeg -v error -y -i "$SAMPLES/sample_hdr10.mp4" -c:v copy -tag:v dvh1 "$SAMPLES/sample_dv.mp4"
+  rm -f "$SAMPLES/sample_dv.mp4"
+  ffmpeg -v error -y -i "$SAMPLES/sample_hdr10.mp4" -c:v copy -tag:v dvh1 "$SAMPLES/sample_dv.mp4" \
+    || { rm -f "$SAMPLES/sample_dv.mp4"; echo "failed to generate sample_dv.mp4" >&2; exit 1; }
 fi
-if [ ! -f "$SAMPLES/sample_sdr.mp4" ] || [ "$FORCE" = "1" ]; then
+if ! ensure_sample sample_sdr.mp4; then
   echo "[gen] SDR sample (x264 8-bit bt709) ..."
+  rm -f "$SAMPLES/sample_sdr.mp4"
   ffmpeg -v error -y -f lavfi -i testsrc2=size=320x180:rate=30 -t 2 \
     -pix_fmt yuv420p -c:v libx264 -crf 18 \
-    -color_primaries bt709 -color_trc bt709 -colorspace bt709 "$SAMPLES/sample_sdr.mp4"
+    -color_primaries bt709 -color_trc bt709 -colorspace bt709 "$SAMPLES/sample_sdr.mp4" \
+    || { rm -f "$SAMPLES/sample_sdr.mp4"; echo "failed to generate sample_sdr.mp4" >&2; exit 1; }
 fi
 
 TOTAL=0

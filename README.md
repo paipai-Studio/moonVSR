@@ -339,12 +339,13 @@ tools/raw_matrix.sh --limit 3   # 调试
 ### 编码支持矩阵（FR-02）
 
 ```bash
-tools/codec_matrix.sh              # 生成样本 + 元数据断言 + 解码 + 超分
+tools/codec_matrix.sh                 # 样本缓存复用 + 元数据断言 + 解码 + 超分
 tools/codec_matrix.sh --decode-only
-tools/codec_matrix.sh --seconds 3  # 调试用
+tools/codec_matrix.sh --seconds 3     # 调试用（帧数期望变化时样本自动重建）
+tools/codec_matrix.sh --regen         # 忽略缓存，强制重新生成样本
 ```
 
-每种编码生成 1 个 10 秒样本（分辨率/帧率刻意不同，避免「读死值」），断言 `codec / width / height / fps / pix_fmt / frames` 与生成参数完全一致：
+每种编码生成 1 个 10 秒样本（分辨率/帧率刻意不同，避免「读死值」），断言 `codec / width / height / fps / pix_fmt / frames` 与生成参数完全一致。样本按参数全量校验后才复用（`codec/width/height/fps/pix_fmt/frames` 六项与期望一致），任一不符或损坏即自动重建，`--regen` 强制重建；`--seconds` 改变帧数期望后缓存自动失效。
 
 | 编码 | 样本 | 读取结果（宽高 / 帧率 / 像素格式 / 帧数） | 解码 | 超分+校验 |
 | --- | --- | --- | --- | --- |
@@ -353,7 +354,7 @@ tools/codec_matrix.sh --seconds 3  # 调试用
 | VP9 | sample_vp9.webm | 640×360 / 24-1 / yuv420p / 240 | ok | PASS |
 | HEVC 10bit | sample_hevc10.mkv | 320×180 / 30-1 / yuv420p10le / 300 | ok | —（仅读取/解码） |
 
-实测 **FR-02：4/4 通过**。样本位于 `fixtures/codecs/`（约 2.2 MB）。
+实测 **FR-02：4/4 通过**（样本缓存复用时约 80 秒，`--decode-only` 约 3 秒；无缓存时 x265 编码 4 个样本约多花 30 秒）。样本位于 `fixtures/codecs/`（约 2.2 MB）。
 
 元数据读取统一走 `tools/probe_video.sh`（`key=value` 或 `--json`），可直接被其他脚本/程序复用：
 
@@ -394,7 +395,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 --end 0.5
 
 映射规则：`--start` 就近取整 `round(start×fps)`，`--end` 向下取整 `floor(end×fps−0.5)`，保证 `[1.0, 2.0)` @30fps 精确对应帧 30..59；越界自动钳制到有效范围，起止倒置（空区间）报错退出（exit 2）。范围模式下音轨随视频同步截取（`-ss SF/fps -t N/fps`，仍 `-c:a copy`），输出校验改为按期望帧数/时长比对。
 
-验收脚本 `tools/range_matrix.sh` 生成 300 帧样本，每帧左上角用 12 个黑白块编码帧号（低位在前，支持 < 4096；黑白是 limited range 往返的精确锚点，量化误差不会翻转位判定——此前用灰度值直接编码帧号，±1~3 的编解码误差导致帧号误读），处理后回读输出片段的首末帧号断言完全一致：
+验收脚本 `tools/range_matrix.sh` 生成 300 帧样本（缓存于 `fixtures/range/sample_frames.mp4`，复用前校验实际帧数与分辨率，不符或损坏自动重建，`--regen` 强制重建），每帧左上角用 12 个黑白块编码帧号（低位在前，支持 < 4096；黑白是 limited range 往返的精确锚点，量化误差不会翻转位判定——此前用灰度值直接编码帧号，±1~3 的编解码误差导致帧号误读），处理后回读输出片段的首末帧号断言完全一致：
 
 | 用例 | 请求 | 期望帧 | 实测首末 |
 | --- | --- | --- | --- |
@@ -433,7 +434,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 --end 0.5
 
 限制：超分帧缓冲固定 8bit，10bit 源按 10→8→10bit 往返（曲线与元数据保留，像素精度有限），管线明示该点。
 
-验收脚本 `tools/hdr_matrix.sh`（样本位于 `fixtures/hdr/`）实测：
+验收脚本 `tools/hdr_matrix.sh`（样本位于 `fixtures/hdr/`；已有样本复用前会做全片解码校验，损坏自动重建，`--force` 强制重建）实测：
 
 | 用例 | 场景 | 结果 |
 | --- | --- | --- |
