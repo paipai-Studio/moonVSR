@@ -89,6 +89,16 @@ moon build --target native --release
 ./moonbit-vsr-api --host 127.0.0.1 --port 8080 --max-jobs 4
 ```
 
+### 持续集成（GitHub Actions）
+
+`.github/workflows/ci.yml` 在 `push`（main）、`pull_request` 与手动触发时运行：
+
+- 安装 MoonBit（优先复用 `~/.moon` 与 `.mooncakes` 缓存）与 Node.js 20（wgpu_mbt 预构建）；
+- `moon update` → `moon check --target native --no-mbti` → `moon build --target native`；
+- 运行与硬件无关的单元测试：`src/core`、`src/codec`、`src/api`、`src/infer`、`src/onnx`、`cmd/main`、`cmd/wasm`；CUDA/WebGPU 真机测试不在托管 runner 上运行；
+- 安装 ffmpeg 后执行 FR-12/33/41/42/50/51/52/53 验收脚本（FR-41 在无 libvmaf 时自动使用 stub）；
+- 失败时上传 `ci-diagnostics.txt`（git 状态、MoonBit 版本、环境、构建产物列表）。
+
 ## 用法
 
 ```bash

@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native build, tests and FR acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MOONVSR_BIN: ${{ github.workspace }}/_build/native/debug/build/cmd/main/main.exe
+      MOONVSR_API_BIN: ${{ github.workspace }}/_build/native/debug/build/cmd/api/api.exe
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache MoonBit toolchain and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.moon
+            .mooncakes
+          key: moonbit-${{ runner.os }}-${{ hashFiles('moon.mod') }}
+          restore-keys: |
+            moonbit-${{ runner.os }}-
+
+      - name: Install MoonBit
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.moon/bin:$PATH"
+          if ! command -v moon >/dev/null 2>&1; then
+            curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          fi
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          moon version
+
+      - name: Setup Node.js (wgpu_mbt prebuild)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Fetch dependencies
+        run: moon update
+
+      - name: Type check
+        run: moon check --target native --no-mbti
+
+      - name: Build native binaries
+        run: moon build --target native
+
+      - name: Unit tests (hardware-independent packages)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # CUDA/WebGPU packages are intentionally excluded: hosted runners
+          # have neither a CUDA device nor a usable WebGPU adapter.
+          for pkg in src/core src/codec src/api src/infer src/onnx cmd/main cmd/wasm; do
+            echo "::group::moon test $pkg"
+            moon test --target native -p "moonvsr/$pkg"
+            echo "::endgroup::"
+          done
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: FR-12 config/video acceptance
+        run: bash tools/config_matrix.sh
+
+      - name: FR-33 report acceptance
+        run: bash tools/report_matrix.sh
+
+      - name: FR-41 VMAF acceptance
+        run: bash tools/vmaf_matrix.sh
+
+      - name: FR-42 hints acceptance
+        run: bash tools/hints_matrix.sh
+
+      - name: FR-50 CLI acceptance
+        run: bash tools/cli_matrix.sh
+
+      - name: FR-51 JSON/YAML config acceptance
+        run: bash tools/config_format_matrix.sh
+
+      - name: FR-52 progress and structured-log acceptance
+        run: bash tools/progress_matrix.sh
+
+      - name: FR-53 HTTP API acceptance
+        run: bash tools/http_api_matrix.sh
+
+      - name: Collect failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "== git status =="
+            git status --short || true
+            echo
+            echo "== moon =="
+            moon version || true
+            echo
+            echo "== environment =="
+            uname -a || true
+            ffmpeg -version 2>/dev/null | head -3 || true
+            echo
+            echo "== build artifacts =="
+            find _build/native/debug/build -maxdepth 3 -type f -name "*.exe" -print 2>/dev/null || true
+          } > ci-diagnostics.txt
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-diagnostics
+          path: ci-diagnostics.txt
+          if-no-files-found: ignore
+          retention-days: 7
