@@ -109,7 +109,8 @@ fn yaml_strip_comment(line : String) -> String {
       }
     } else if c == 34 || c == 39 {
       quote = c
-    } else if c == 35 && (i == 0 || bytes[i - 1].to_int() == 32) {
+    } else if c == 35 &&
+      (i == 0 || bytes[i - 1].to_int() == 32 || bytes[i - 1].to_int() == 9) {
       end = i
       break
     }
@@ -211,9 +212,10 @@ fn load_config_pairs(
   path : String,
   data : Bytes,
 ) -> Array[(String, String)] raise {
-  if path.has_suffix(".json") {
+  let lower = path.to_lower()
+  if lower.has_suffix(".json") {
     parse_json_config(@utf8.decode_lossy(data), path)
-  } else if path.has_suffix(".yaml") || path.has_suffix(".yml") {
+  } else if lower.has_suffix(".yaml") || lower.has_suffix(".yml") {
     parse_yaml_config(@utf8.decode_lossy(data), path)
   } else {
     parse_config_bytes(data)
@@ -254,7 +256,8 @@ fn config_pairs(cfg : PipelineConfig) -> Array[(String, String)] {
 ///|
 fn config_file_text(cfg : PipelineConfig, path : String) -> String raise {
   let pairs = config_pairs(cfg)
-  if path.has_suffix(".json") {
+  let lower = path.to_lower()
+  if lower.has_suffix(".json") {
     let entries : Array[(String, Json)] = []
     for pair in pairs {
       let (key, value) = pair
@@ -265,7 +268,7 @@ fn config_file_text(cfg : PipelineConfig, path : String) -> String raise {
       }
     }
     Json::object(Map::from_array(entries)).stringify() + "\n"
-  } else if path.has_suffix(".yaml") || path.has_suffix(".yml") {
+  } else if lower.has_suffix(".yaml") || lower.has_suffix(".yml") {
     let mut text = "# moonVSR pipeline config (FR-51 YAML)\n"
     for pair in pairs {
       let (key, value) = pair

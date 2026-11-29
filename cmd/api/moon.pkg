@@ -1,7 +1,6 @@
 import {
   "moonvsr/src/api" @vsrapi,
   "moonbitlang/core/env",
-  "moonbitlang/core/async",
   "moonbitlang/x/fs",
 }
 

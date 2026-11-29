@@ -1181,6 +1181,13 @@ test "vmaf model validation rejects filter metacharacters (FR-41)" {
 test "vmaf temp stream append writes rgb24 payload (FR-41)" {
   let path = "/tmp/moonvsr_vmaf_test_\{@env.now()}.rgb"
   @codec.vmaf_temp_reset(path)
+  let duplicate = try {
+    @codec.vmaf_temp_reset(path)
+    false
+  } catch {
+    _ => true
+  }
+  inspect(duplicate, content="true")
   let img = @core.Image::blank(2, 2)
   for y in 0..<2 {
     for x in 0..<2 {

@@ -1,7 +1,22 @@
 ///|
 /// FR-53: OpenAPI 3.0 description served at `GET /openapi.json`. Kept as a
 /// static document so the HTTP surface and its schemas stay discoverable.
+let openapi_cache : Ref[Json?] = Ref(None)
+
+///|
 pub fn openapi_json() -> Json {
+  match openapi_cache.val {
+    Some(v) => v
+    None => {
+      let parsed = parse_openapi_json()
+      openapi_cache.val = Some(parsed)
+      parsed
+    }
+  }
+}
+
+///|
+fn parse_openapi_json() -> Json {
   let text =
     #|{
     #|  "openapi": "3.0.3",

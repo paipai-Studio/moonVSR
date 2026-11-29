@@ -76,4 +76,10 @@ int vsr_ffmpeg_finish(long long handle) {
   return 0;
 }
 
-const char *vsr_ffmpeg_last_error(void) { return g_ffmpeg_error; }
+int vsr_ffmpeg_last_error(char *buf, int cap) {
+  if (buf == NULL || cap <= 0) {
+    return 0;
+  }
+  snprintf(buf, (size_t)cap, "%s", g_ffmpeg_error);
+  return (int)strlen(buf);
+}

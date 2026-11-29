@@ -1439,8 +1439,9 @@ curl -sS http://127.0.0.1:8080/v1/jobs/<id>/output -o result.ppm
 | A14 | 非法 model → failed + 非零退出 + result 409 | PASS |
 | A15 | 不支持的方法 405 | PASS |
 | A16 | 单帧/序列用错 output 端点 400 | PASS |
+| A17 | 超过 1 MiB 的请求体 413 | PASS |
 
-实测 **FR-53：16/16 通过**（本地 HTTP 服务、作业隔离、结果获取与 OpenAPI 文档）。单元测试覆盖：作业请求解析/字段校验、CLI 参数与输出目录隔离、FR-52 进度事件解析、job id 唯一性。
+实测 **FR-53：17/17 通过**（本地 HTTP 服务、作业隔离、结果获取与 OpenAPI 文档）。单元测试覆盖：作业请求解析/字段校验、CLI 参数与输出目录隔离、FR-52 进度事件解析、job id 唯一性。
 
 ## 环境说明与限制
 

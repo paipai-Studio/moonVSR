@@ -60,7 +60,7 @@ fn usage() -> String {
     #|  --out <out.ppm|video.mp4> / --out-dir <dir>
     #|  --model default|fast|<model.json|model.onnx>
     #|  --scale <N>          output magnification factor
-    #|  --config <file>      load key = value settings; --config-out <file> saves
+    #|  --config <file>      load JSON/YAML/legacy settings; --config-out <file> saves
     #|
     #|quality presets (FR-15), applies to every upscale/bench command:
     #|  --quality speed|balanced|quality

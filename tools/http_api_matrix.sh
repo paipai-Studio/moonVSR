@@ -314,6 +314,14 @@ try:
 except Exception as e:
     report("A16", "wrong output endpoint -> 400", False, str(e))
 
+# A17 oversized request body
+try:
+    status, body, _ = request("POST", "/v1/jobs", raw="x" * 1048577)
+    assert status == 413 and "exceeds 1 MiB" in json.loads(body)["error"], (status, body)
+    report("A17", "oversized body -> 413", True, "PASS")
+except Exception as e:
+    report("A17", "oversized body -> 413", False, str(e))
+
 print("-------------------------------------------------------------------------------------------------")
 if failed == 0:
     print("\033[32mFR-53: PASS  (%d/%d cases: local HTTP API + concurrency isolation)\033[0m"

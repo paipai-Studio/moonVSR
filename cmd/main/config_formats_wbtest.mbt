@@ -142,3 +142,16 @@ test "config-out json and yaml reload to the same settings (FR-51)" {
   inspect(legacy_cfg.scale, content="2")
   inspect(legacy_cfg.sharpen, content="0.4")
 }
+
+///|
+test "config extension matching is case-insensitive (FR-51)" {
+  let id = @env.now()
+  let path = "/tmp/moonvsr_fr51_case_\{id}.JSON"
+  @fs.write_bytes_to_file(
+    path,
+    @utf8.encode("{\"engine\":\"cpu\",\"scale\":2}"),
+  )
+  let cfg = resolve_config(["moonvsr", "upscale", "--config", path], 0.0)
+  inspect(cfg.engine, content="cpu")
+  inspect(cfg.scale, content="2")
+}

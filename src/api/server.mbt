@@ -174,15 +174,47 @@ fn output_names(dir : String) -> Array[String] {
 }
 
 ///|
+/// Reads only the tail of a log file so polling a long-running job does not
+/// re-read and re-decode the whole log on every request.
+fn read_file_tail(path : String, max_bytes : Int64) -> String {
+  let file = try {
+    @fs.open(path, mode=@fs.ReadOnly)
+  } catch {
+    _ => return ""
+  }
+  defer file.close()
+  let size = try {
+    file.size()
+  } catch {
+    _ => return ""
+  }
+  let start = if size > max_bytes { size - max_bytes } else { 0L }
+  let n = (size - start).to_int()
+  if n <= 0 {
+    return ""
+  }
+  let buf : FixedArray[Byte] = FixedArray::make(n, b'\x00')
+  let got = try {
+    file.read_into_at(buf.mut_view(), position=start)
+  } catch {
+    _ => return ""
+  }
+  let used = if got > n { n } else { got }
+  if used <= 0 {
+    return ""
+  }
+  @utf8.decode_lossy(Bytes::from_fixedarray(buf, len=used))
+}
+
+///|
 fn progress_of(state : JobState) -> JobProgress? {
   let log_path = state.dir + "/log.txt"
   if !@fs.path_exists(log_path) {
     return None
   }
-  let text = try {
-    @fs.read_file_to_string(log_path)
-  } catch {
-    _ => return None
+  let text = read_file_tail(log_path, 65536L)
+  if text == "" {
+    return None
   }
   parse_last_progress(text)
 }
@@ -289,7 +321,7 @@ async fn run_job(manager : JobManager, id : String) -> Unit {
       args,
       stdin=@process.Empty,
       stdout=@process.ToFile(log_path),
-      stderr=@process.AppendFile(log_path),
+      stderr=@process.DuplicateStdout,
       inherit_env=true,
     )
   } catch {
@@ -660,6 +692,15 @@ async fn handle_request(
       send_json(conn, 200, "OK", manager.list_json())
     } else if verb == "POST" {
       let body = conn.text.read_all()
+      if body.length() > 1048576 {
+        send_error(
+          conn,
+          413,
+          "PayloadTooLarge",
+          "request body exceeds 1 MiB",
+        )
+        return
+      }
       let job_request = try {
         parse_job_request(body)
       } catch {

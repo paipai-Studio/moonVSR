@@ -48,6 +48,13 @@ fn codec_error_string() -> String {
 }
 
 ///|
+/// Quotes one shell argument. ffmpeg runs through popen(), so user-supplied
+/// output/audio paths must not be able to close the quoting and inject flags.
+fn shell_quote(value : String) -> String {
+  "'" + value.replace_all(old="'", new="'\\''") + "'"
+}
+
+///|
 /// True when an ffmpeg binary is reachable on PATH.
 pub fn FfmpegEncoder::available() -> Bool {
   vsr_ffmpeg_available() != 0
@@ -290,12 +297,12 @@ pub fn FfmpegEncoder::start(
   // most widely supported audio codec); -shortest clips both streams to the
   // shorter duration so audio and video start and end in sync.
   let audio_input = if audio != "" {
-    " -i \"\{audio}\" -c:a aac -shortest"
+    " -i " + shell_quote(audio) + " -c:a aac -shortest"
   } else {
     ""
   }
   let cmd =
-    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{movflags} \"\{output}\""
+    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{movflags} \{shell_quote(output)}"
   let cmd_bytes = @utf8.encode(cmd)
   let handle = vsr_ffmpeg_open(cmd_bytes, cmd_bytes.length())
   if handle == 0L {

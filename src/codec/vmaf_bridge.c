@@ -31,7 +31,8 @@ int vsr_vmaf_truncate(const char *path_data, int path_len) {
   if (!vmaf_copy_path(path_data, path_len, path, sizeof(path), "VMAF temp")) {
     return -1;
   }
-  FILE *f = fopen(path, "wb");
+  // Exclusive create avoids following a pre-existing symlink in /tmp.
+  FILE *f = fopen(path, "wbx");
   if (f == NULL) {
     snprintf(g_vmaf_error, sizeof(g_vmaf_error),
              "cannot create %.1024s: %s", path, strerror(errno));
