@@ -70,6 +70,13 @@ moon build --target native --release
 
 产物：`_build/native/release/build/cmd/main/main.exe`。CUDA 库在运行时按 `$VSR_CUDA_LIB` → `./cuda/build/` → `<项目根>/cuda/build/` 顺序查找；找不到时自动回退 WebGPU。
 
+仓库根目录另提供稳定的 CLI 包装器 `./moonbit-vsr`（优先 release 产物，缺失时回退 debug），可直接作为命令入口使用：
+
+```bash
+./moonbit-vsr --help
+./moonbit-vsr --version
+```
+
 ## 用法
 
 ```bash
@@ -1221,6 +1228,47 @@ JSON 报告示例（节选）：
 | H10 | 未启用 hints 的 CSV 仍为 29 列 | PASS |
 
 实测 **FR-42：10/10 通过**（用高清晰棋盘、平滑渐变、8×8 块边界合成帧验证清晰度/压缩伪影分档，以及 JSON/CSV 序列化与错误路径）。单元测试覆盖：清晰度/块效应分数可区分合成帧、分档阈值、hints 序列化（启用/未启用）、`--quality-hints` 需要 `--report`。
+
+### CLI 工具（FR-50）
+
+统一入口为 `moonbit-vsr`（仓库根 `./moonbit-vsr`，转发到 native 构建产物）。`moonbit-vsr --help` 输出完整命令与参数说明，`--version` 输出版本。
+
+- **入口**：`./moonbit-vsr <command> ...`；构建 `moon build --target native --release` 后优先 release，缺失回退 debug；
+- **输入 / 输出**：`--in` / `--in-dir` / `--in-raw`，`--out` / `--out-dir`；
+- **模型 / 倍率 / 配置**：`--model`、`--scale`、`--config` / `--config-out`；
+- **日志级别**：`--log-level error|warn|info|debug`（默认 `info`）；`--quiet` 仍可只抑制逐帧进度。`error` 抑制 config/summary/进度/设备等运行日志，`debug` 额外打印 `debug   :` 诊断；`probe/quality/models/infer` 的结果输出不受影响；
+- **帮助 / 版本**：`-h`、`--help`、`help`、`--version`、`version`；
+- 未知命令、非法或缺少取值的 `--log-level` 均非零退出并明确报错。
+
+示例命令（可跑通）：
+
+```bash
+./moonbit-vsr --help
+./moonbit-vsr --version
+./moonbit-vsr upscale --in in.ppm --out out.ppm --model default \
+  --scale 2 --config pipeline.cfg --log-level info
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
+  --config config.cfg --config-out effective.cfg --log-level debug
+```
+
+验收脚本 `tools/cli_matrix.sh`：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| C01 | `--help` 列出命令与输入/输出/模型/倍率/配置/日志级别参数 | PASS |
+| C02 | `-h` / `help` 与 `--help` 等价 | PASS |
+| C03 | `--version` 输出版本 | PASS |
+| C04 | `upscale --help` 打印帮助 | PASS |
+| C05 | 未知命令非零退出并提示 | PASS |
+| C06 | 非法 `--log-level` 明确拒绝 | PASS |
+| C07 | `--log-level` 缺值明确拒绝 | PASS |
+| C08 | 示例命令（in/out/model/scale/config/log-level）端到端跑通 | PASS |
+| C09 | `--log-level error` 抑制运行摘要与进度 | PASS |
+| C10 | `--log-level debug` 输出诊断行 | PASS |
+| C11 | `--quiet` 抑制逐帧进度但保留摘要 | PASS |
+| C12 | `--config-out` 保存生效配置 | PASS |
+
+实测 **FR-50：12/12 通过**（包装器入口 + 帮助/版本 + 参数校验 + 示例命令 + 日志级别行为）。单元测试覆盖：`--log-level` 解析与运行时切换、帮助文本包含全部必需参数。
 
 ## 环境说明与限制
 

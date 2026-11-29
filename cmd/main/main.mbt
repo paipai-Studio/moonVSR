@@ -1,7 +1,7 @@
 ///|
 fn usage() -> String {
   let text =
-    #|moonVSR - GPU video super-resolution powered by MoonBit + WebGPU compute
+    #|moonbit-vsr (moonVSR) - GPU video super-resolution powered by MoonBit + WebGPU compute
     #|
     #|commands:
     #|  probe                                   print CUDA / WebGPU / CPU device status
@@ -49,6 +49,18 @@ fn usage() -> String {
     #|                                          integrity + JSON metadata manifest;
     #|  infer ... --model <name>@<version>      resolve through the registry
     #|
+    #|global options (any command):
+    #|  -h, --help                          print this help and exit
+    #|  --version                           print version and exit
+    #|  --log-level error|warn|info|debug   runtime log verbosity (default info)
+    #|
+    #|common pipeline parameters (see below for the full list):
+    #|  --in <frame.ppm> / --in-dir <dir> / --in-raw <frames>
+    #|  --out <out.ppm|video.mp4> / --out-dir <dir>
+    #|  --model default|fast|<model.json|model.onnx>
+    #|  --scale <N>          output magnification factor
+    #|  --config <file>      load key = value settings; --config-out <file> saves
+    #|
     #|quality presets (FR-15), applies to every upscale/bench command:
     #|  --quality speed|balanced|quality
     #|    speed    : model=fast    sharpen=0.0 temporal=0.0  window=1 — pure resample, fastest
@@ -85,6 +97,13 @@ fn usage() -> String {
     #|  every run prints "config : ..." summarizing the effective settings
     #|
     #|video pipeline: tools/ffmpeg_vsr.sh <in.mp4> <out.mp4> <scale>
+    #|
+    #|examples:
+    #|  moonbit-vsr probe
+    #|  moonbit-vsr upscale --in in.ppm --out out.ppm --model default \
+    #|      --scale 2 --config pipeline.cfg --log-level info
+    #|  moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
+    #|      --config config.cfg --config-out effective.cfg --log-level debug
     #|
   text
 }
@@ -679,7 +698,7 @@ fn save_config_file(cfg : PipelineConfig, path : String) -> Unit raise {
     "batch = \{cfg.batch}\n" +
     "roi = \{roi_txt}\n"
   @fs.write_bytes_to_file(path, ascii_bytes(text))
-  println("config-out: \{path}")
+  log_info("config-out: \{path}")
 }
 
 ///|
@@ -747,10 +766,10 @@ fn create_processor(engine : String) -> Processor raise {
   if engine == "cuda" || engine == "auto" {
     if @cuda.CudaUpscaler::available() {
       let upscaler = @cuda.CudaUpscaler::create()
-      println("device  : " + upscaler.describe())
+      log_info("device  : " + upscaler.describe())
       return Cuda(upscaler)
     }
-    println(
+    log_warn(
       "fallback: cuda unavailable (\{@cuda.CudaUpscaler::last_error()}), falling back to webgpu",
     )
   }
@@ -758,11 +777,11 @@ fn create_processor(engine : String) -> Processor raise {
     let webgpu : Processor? = try {
       let ctx = @gpu.GpuContext::create()
       let upscaler = @gpu.GpuUpscaler::create(ctx)
-      println("device  : " + ctx.describe())
+      log_info("device  : " + ctx.describe())
       Some(WebGpu(upscaler))
     } catch {
       e => {
-        println("fallback: webgpu unavailable (\{e}), falling back to cpu")
+        log_warn("fallback: webgpu unavailable (\{e}), falling back to cpu")
         None
       }
     }
@@ -772,7 +791,7 @@ fn create_processor(engine : String) -> Processor raise {
     }
   }
   let upscaler = @core.CpuUpscaler::create()
-  println("device  : " + upscaler.describe())
+  log_info("device  : " + upscaler.describe())
   Cpu(upscaler)
 }
 
@@ -961,15 +980,16 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   let matrix = @core.ColorMatrix::from_name(matrix_name)
   let range = @core.ColorRange::from_name(range_name)
   let cfg = resolve_config(args, 0.0)
+  let quiet = has_flag(args, "--quiet") || !info_enabled()
   let data = @fs.read_file(input)
   let total = @core.raw_frame_count(raw, data, width, height)
   let frame_size = raw.frame_size(width, height)
   let count = if limit > 0 && limit < total { limit } else { total }
-  println(
+  log_info(
     "input   : \{input} (\{total} raw frames, \{width}x\{height}, scale x\{cfg.scale})",
   )
-  println("raw     : \{raw_name} / matrix=\{matrix_name} / range=\{range_name}")
-  println(cfg.summary())
+  log_info("raw     : \{raw_name} / matrix=\{matrix_name} / range=\{range_name}")
+  log_info(cfg.summary())
   if video_out is None {
     if !@fs.path_exists(output_dir) {
       @fs.create_dir(output_dir)
@@ -985,7 +1005,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     tile=cfg.tile,
     roi=cfg.roi,
   )
-  println("batch   : " + processor.batch_status(options, cfg.batch))
+  log_info("batch   : " + processor.batch_status(options, cfg.batch))
   // FR-17 checkpoint resume for raw sequences (expected output size is known
   // from --width/--height x scale; output names are out_XXXXXX.ppm).
   let resume_on = match video_out {
@@ -1110,7 +1130,9 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   while idx < count {
     if resume_on && plan[idx] {
       skipped = skipped + 1
-      println("frame \{idx + 1}/\{count} | skipped (already done)")
+      if !quiet {
+        println("frame \{idx + 1}/\{count} | skipped (already done)")
+      }
       idx = idx + 1
       continue
     }
@@ -1223,7 +1245,9 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       Some(v) => v
       None => "ppm"
     }
-    println("frame \{done}/\{count} | \{frame_ms} ms | raw -> \{sink_txt}")
+    if !quiet {
+      println("frame \{done}/\{count} | \{frame_ms} ms | raw -> \{sink_txt}")
+    }
     idx = g
   }
   let elapsed = @env.now() - started
@@ -1231,7 +1255,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     (Some(v), Some(e)) => {
       let frames_done = e.finish()
       let codec_label = @codec.Codec::parse(codec_flag).label()
-      println(
+      log_info(
         "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames, \{e.quality.describe()}, \{e.audio_describe()})",
       )
     }
@@ -1246,7 +1270,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     Some(v) => v
     None => output_dir
   }
-  println(
+  log_info(
     "summary : \{count} frames | total \{elapsed} ms | out \{out_txt}\{skip_txt}",
   )
   // FR-33: quality report (JSON/CSV)
@@ -1309,14 +1333,14 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     }
     match vmaf_score {
       Some(v) =>
-        println(
+        log_info(
           "vmaf    : \{v.describe()} (backend=\{vmaf_backend} model=\{vmaf_model})",
         )
       None => ()
     }
     match report.hints {
       Some(h) =>
-        println(
+        log_info(
           "hints   : sharpness=\{h.sharpness}, compression_artifacts=\{h.compression_artifacts} (\{h.summary})",
         )
       None => ()
@@ -1330,7 +1354,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       Some(h) => " | hints sharpness=\{h.sharpness} artifacts=\{h.compression_artifacts}"
       None => ""
     }
-    println(
+    log_info(
       "report  : \{report_path} (\{collector.describe()}\{vmaf_txt}\{hints_txt})",
     )
   }
@@ -1359,11 +1383,11 @@ fn run_upscale(args : Array[String]) -> Unit raise {
   let cfg = resolve_config(args, 0.0)
   let image = @core.parse_ppm(@fs.read_file(input))
   if cfg.window != 1 {
-    println(
+    log_info(
       "temporal: single-frame input has no history, window \{cfg.window} falls back to 1",
     )
   }
-  println(
+  log_info(
     "input   : " +
     input +
     " (" +
@@ -1372,7 +1396,7 @@ fn run_upscale(args : Array[String]) -> Unit raise {
     image.height.to_string() +
     ")",
   )
-  println(cfg.summary())
+  log_info(cfg.summary())
   let processor = create_processor(cfg.engine)
   save_config_if_requested(cfg, args)
   let started = @env.now()
@@ -1390,7 +1414,7 @@ fn run_upscale(args : Array[String]) -> Unit raise {
   let elapsed = @env.now() - started
   let ppm = @core.encode_ppm(result)
   @fs.write_bytes_to_file(output, Bytes::from_array(ppm[:]))
-  println(
+  log_info(
     "output  : " +
     output +
     " (" +
@@ -1429,7 +1453,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     }
   }
   files.sort_by(fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
-  println("frames  : \{files.length()} PPM files from \{input_dir}")
+  log_info("frames  : \{files.length()} PPM files from \{input_dir}")
   let processor = create_processor(cfg.engine)
   save_config_if_requested(cfg, args)
   if video_out is None {
@@ -1445,12 +1469,12 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     tile=cfg.tile,
     roi=cfg.roi,
   )
-  println("batch   : " + processor.batch_status(options, cfg.batch))
-  println(cfg.summary())
-  let quiet = match flag_value(args, "--quiet") {
+  log_info("batch   : " + processor.batch_status(options, cfg.batch))
+  log_info(cfg.summary())
+  let quiet = (match flag_value(args, "--quiet") {
     Some(_) => true
     None => false
-  }
+  }) || !info_enabled()
   let total = files.length()
   // FR-17 checkpoint resume: the expected output size comes from the first
   // input frame (output = whole frame scaled; ROI keeps full-frame output).
@@ -1688,14 +1712,14 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   } else {
     ""
   }
-  println(
+  log_info(
     "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{cfg.scale}\{skip_txt}",
   )
   match (video_out, encoder) {
     (Some(v), Some(e)) => {
       let frames_done = e.finish()
       let codec_label = @codec.Codec::parse(codec_flag).label()
-      println(
+      log_info(
         "output  : \{v} (\{codec_label}, \{video_fps} fps, \{frames_done} frames, \{e.quality.describe()}, \{e.audio_describe()})",
       )
     }
@@ -1757,14 +1781,14 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     }
     match vmaf_score {
       Some(v) =>
-        println(
+        log_info(
           "vmaf    : \{v.describe()} (backend=\{vmaf_backend} model=\{vmaf_model})",
         )
       None => ()
     }
     match report.hints {
       Some(h) =>
-        println(
+        log_info(
           "hints   : sharpness=\{h.sharpness}, compression_artifacts=\{h.compression_artifacts} (\{h.summary})",
         )
       None => ()
@@ -1778,7 +1802,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       Some(h) => " | hints sharpness=\{h.sharpness} artifacts=\{h.compression_artifacts}"
       None => ""
     }
-    println(
+    log_info(
       "report  : \{report_path} (\{collector.describe()}\{vmaf_txt}\{hints_txt})",
     )
   }
@@ -1823,7 +1847,7 @@ fn run_bench(args : Array[String]) -> Unit raise {
   for _ in 0..<frames_per_iter {
     frames.push(synthetic_frame(width, height))
   }
-  println("batch   : " + processor.batch_status(options, cfg.batch))
+  log_info("batch   : " + processor.batch_status(options, cfg.batch))
   ignore(processor.process_frames(frames, options, cfg.batch))
   processor.reset_temporal()
   let started = @env.now()
@@ -1839,7 +1863,7 @@ fn run_bench(args : Array[String]) -> Unit raise {
   } else {
     ""
   }
-  println(
+  log_info(
     "\{width}x\{height} -> \{width * cfg.scale}x\{height * cfg.scale} | scale x\{cfg.scale} | \{total_frames} frames in \{elapsed} ms | \{per_frame} ms/frame | \{fps} fps\{mode_txt}",
   )
   processor.release()
@@ -2070,7 +2094,23 @@ fn main {
     return
   }
   let command = args[1]
+  if command == "help" || command == "-h" || command == "--help" {
+    println(usage())
+    return
+  }
+  if command == "version" || command == "--version" {
+    println("moonbit-vsr 0.1.0")
+    return
+  }
+  if has_flag(args, "--help") || has_flag(args, "-h") {
+    println(usage())
+    return
+  }
   try {
+    init_log_level(args)
+    log_debug(
+      "debug   : command=\{command} log-level=\{current_log_level().label()}",
+    )
     if command == "probe" {
       run_probe()
     } else if command == "quality" {
@@ -2091,11 +2131,13 @@ fn main {
     } else if command == "models" {
       run_models(args)
     } else {
+      log_error("error: unknown command: \{command}")
       println(usage())
+      @env.exit(1)
     }
   } catch {
     e => {
-      println("error: " + "\{e}")
+      log_error("error: " + "\{e}")
       @env.exit(1)
     }
   }

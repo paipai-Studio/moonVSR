@@ -1287,3 +1287,48 @@ test "quality hints flag requires report (FR-42)" {
   }
   inspect(failed, content="true")
 }
+
+///|
+test "log level parsing and help coverage (FR-50)" {
+  inspect(parse_log_level("error").label(), content="error")
+  inspect(parse_log_level("warn").label(), content="warn")
+  inspect(parse_log_level("info").label(), content="info")
+  inspect(parse_log_level("debug").label(), content="debug")
+  let failed = try {
+    ignore(parse_log_level("loud"))
+    false
+  } catch {
+    msg => "\{msg}".contains("invalid --log-level")
+  }
+  inspect(failed, content="true")
+  let text = usage()
+  inspect(text.contains("moonbit-vsr"), content="true")
+  inspect(text.contains("--in <frame.ppm>"), content="true")
+  inspect(text.contains("--out <out.ppm"), content="true")
+  inspect(text.contains("--model default|fast"), content="true")
+  inspect(text.contains("--scale <N>"), content="true")
+  inspect(text.contains("--config <file>"), content="true")
+  inspect(text.contains("--log-level error|warn|info|debug"), content="true")
+  inspect(text.contains("-h, --help"), content="true")
+  inspect(text.contains("--version"), content="true")
+}
+
+///|
+test "init log level changes runtime verbosity (FR-50)" {
+  init_log_level(["moonvsr", "upscale", "--log-level", "debug"])
+  inspect(current_log_level().label(), content="debug")
+  inspect(debug_enabled(), content="true")
+  init_log_level(["moonvsr", "upscale", "--log-level", "error"])
+  inspect(current_log_level().label(), content="error")
+  inspect(info_enabled(), content="false")
+  init_log_level(["moonvsr", "upscale"])
+  inspect(current_log_level().label(), content="info")
+  let failed = try {
+    ignore(init_log_level(["moonvsr", "upscale", "--log-level"]))
+    false
+  } catch {
+    msg => "\{msg}".contains("--log-level requires a value")
+  }
+  inspect(failed, content="true")
+  init_log_level(["moonvsr", "upscale"])
+}

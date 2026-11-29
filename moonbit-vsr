@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# FR-50: stable CLI entry point. `moonbit-vsr --help` works from the repo; the
+# wrapper forwards to the native build (release preferred, debug fallback).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ -n "${MOONVSR_BIN:-}" ] && [ -x "${MOONVSR_BIN}" ]; then
+  exec "${MOONVSR_BIN}" "$@"
+fi
+
+for candidate in \
+  "$ROOT/_build/native/release/build/cmd/main/main.exe" \
+  "$ROOT/_build/native/debug/build/cmd/main/main.exe"; do
+  if [ -x "$candidate" ]; then
+    exec "$candidate" "$@"
+  fi
+done
+
+echo "moonbit-vsr: native binary not found; run: moon build --target native" >&2
+exit 127
