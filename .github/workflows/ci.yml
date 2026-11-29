@@ -79,6 +79,13 @@ jobs:
       - name: FR-26 wasm acceptance
         run: bash tools/wasm_matrix.sh
 
+      - name: FR-20/21/22/23 inference layer acceptance
+        run: |
+          bash tools/infer_matrix.sh
+          bash tools/onnx_matrix.sh
+          bash tools/precision_matrix.sh
+          bash tools/registry_matrix.sh
+
       - name: Install ffmpeg
         run: |
           sudo apt-get update

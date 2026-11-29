@@ -28,6 +28,13 @@ fi
 command -v "$RUNNER" >/dev/null || { echo "$RUNNER not found (moon toolchain runtime)" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 2; }
 command -v node >/dev/null || { echo "node is required" >&2; exit 2; }
+if [ ! -f "$WASM" ] && [ -z "${MOONVSR_WASM:-}" ]; then
+  DEBUG_WASM="$ROOT/_build/wasm/debug/build/cmd/wasm/wasm.wasm"
+  if [ -f "$DEBUG_WASM" ]; then
+    WASM="$DEBUG_WASM"
+    echo "[fallback] using debug wasm artifact: $DEBUG_WASM" >&2
+  fi
+fi
 if [ ! -f "$WASM" ]; then
   echo "wasm artifact not found: $WASM" >&2
   echo "run: moon build --target wasm cmd/wasm" >&2

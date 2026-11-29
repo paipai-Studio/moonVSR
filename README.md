@@ -105,6 +105,7 @@ moon build --target native --release
 - `moon update` → `moon check --target native --no-mbti` → `moon build --target native`；
 - 运行与硬件无关的单元测试：`src/core`、`src/codec`、`src/api`、`src/infer`、`src/onnx`、`cmd/main`、`cmd/wasm`；CUDA/WebGPU 真机测试不在托管 runner 上运行；
 - 构建 wasm 目标并执行 FR-26 验收（`tools/wasm_matrix.sh`，Node.js + `moonrun`），校验 wasm 产物与 native 输出逐字节一致；
+- 执行推理层验收 FR-20/21/22/23（`infer/onnx/precision/registry_matrix.sh`，纯 CPU 示例模型、零 GPU 依赖，合计约 2 秒）；
 - 安装 ffmpeg 后执行 FR-12/33/41/42/50/51/52/53 验收脚本（FR-41 在无 libvmaf 时自动使用 stub）；
 - 失败时上传 `ci-diagnostics.txt`（git 状态、MoonBit/Node/ffmpeg 版本与 libvmaf 可用性、native/wasm 构建产物列表）。
 
