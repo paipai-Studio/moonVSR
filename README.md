@@ -1,5 +1,7 @@
 # moonVSR
 
+[![CI](https://github.com/paipai-Studio/moonVSR/actions/workflows/ci.yml/badge.svg)](https://github.com/paipai-Studio/moonVSR/actions/workflows/ci.yml)
+
 基于 **MoonBit** 的 GPU 视频超分辨率工具。超分算子以 GPU compute 实现，MoonBit 负责管线编排、帧调度、参数打包与视频 IO，提供两个可切换的 GPU 后端：
 
 - **CUDA 后端**（默认优先）：NVIDIA GPU 上实测可用，生产路径；
@@ -96,46 +98,49 @@ moon build --target native --release
 - 安装 MoonBit（优先复用 `~/.moon` 与 `.mooncakes` 缓存）与 Node.js 20（wgpu_mbt 预构建）；
 - `moon update` → `moon check --target native --no-mbti` → `moon build --target native`；
 - 运行与硬件无关的单元测试：`src/core`、`src/codec`、`src/api`、`src/infer`、`src/onnx`、`cmd/main`、`cmd/wasm`；CUDA/WebGPU 真机测试不在托管 runner 上运行；
+- 构建 wasm 目标并执行 FR-26 验收（`tools/wasm_matrix.sh`，Node.js + `moonrun`），校验 wasm 产物与 native 输出逐字节一致；
 - 安装 ffmpeg 后执行 FR-12/33/41/42/50/51/52/53 验收脚本（FR-41 在无 libvmaf 时自动使用 stub）；
-- 失败时上传 `ci-diagnostics.txt`（git 状态、MoonBit 版本、环境、构建产物列表）。
+- 失败时上传 `ci-diagnostics.txt`（git 状态、MoonBit/Node/ffmpeg 版本与 libvmaf 可用性、native/wasm 构建产物列表）。
 
 ## 用法
 
+所有示例使用仓库根目录的包装器 `./moonbit-vsr`：它优先执行 release 产物，缺失时回退 debug 产物，因此**无需**把 `main.exe` 加入 `PATH`，也不要在仓库根直接输入 `main.exe`（会 command not found）。需要指定其他产物时，设置 `MOONVSR_BIN=/path/to/main.exe` 即可。
+
 ```bash
-main.exe probe      # 查看 CUDA / WebGPU 设备状态
+./moonbit-vsr probe      # 查看 CUDA / WebGPU 设备状态
 ```
 
 ```bash
 # 单帧
-main.exe upscale --in in.ppm --out out.ppm --scale 2 --sharpen 0.6
+./moonbit-vsr upscale --in in.ppm --out out.ppm --scale 2 --sharpen 0.6
 
 # 帧序列（时序融合跨帧生效，窗口可配置）
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --sharpen 0.6 --temporal 0.2 --window 3 --engine auto
 
 # 流水线配置（FR-12）：模型预设 / tile 分块 / 配置文件复现
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --model fast --tile 256 --config-out effective.cfg   # 保存生效配置
-main.exe upscale --in-dir frames/ --out-dir out2/ --config effective.cfg  # 复现
+./moonbit-vsr upscale --in-dir frames/ --out-dir out2/ --config effective.cfg  # 复现
 
 # ROI 区域超分（FR-14）：只增强指定区域，其余保持未增强内容
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --sharpen 0.6 --roi 40,30,240,120
 
 # 画质档位（FR-15）：速度优先 / 均衡 / 画质优先；显式参数覆盖档位内对应项
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --quality quality
-main.exe quality    # 打印三档参数模板与说明
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --quality quality
+./moonbit-vsr quality    # 打印三档参数模板与说明
 
 # 时域稳定性开关（FR-16）：off 硬关闭时序融合（temporal=0），显式 --temporal 仍优先
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --anti-flicker off
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --anti-flicker off
 tools/stability_demo.sh    # 生成 off/on 并排对比样例 + 帧间闪烁度量
 
 # 断点续跑（FR-17）：中断后从上次进度继续，续跑输出与一次跑完逐像素一致
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --temporal 0.4 --window 5 --resume
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --temporal 0.4 --window 5 --resume
 
 # 指定后端 / 基准测试
-main.exe upscale ... --engine webgpu
-main.exe bench --width 1280 --height 720 --scale 2 --iters 100 --engine cuda
+./moonbit-vsr upscale ... --engine webgpu
+./moonbit-vsr bench --width 1280 --height 720 --scale 2 --iters 100 --engine cuda
 ```
 
 `--engine`：`auto`（默认，CUDA 可用则用 CUDA）、`cuda`、`webgpu`。
@@ -303,7 +308,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --audio 2,0    # 顺序可控
 CLI 原生支持 headerless 原始帧序列（不经过 ffmpeg 解码），直接读入并逐帧超分：
 
 ```bash
-main.exe upscale --in-raw frames.yuv --raw-format yuv420p \
+./moonbit-vsr upscale --in-raw frames.yuv --raw-format yuv420p \
     --width 320 --height 180 --out-dir out --scale 2 \
     [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
 ```
@@ -457,7 +462,7 @@ CLI `--scale` 支持 1..4 整数倍率（x2 / x4 为 P0 档位），输出尺寸
 CLI `--window` 支持时序窗口大小 1/3/5/7（P0 档位），两个后端分别校验 `window ∈ {1,3,5,7}`，越界明确报错 `window must be one of 1/3/5/7`，不静默回退。窗口是**因果窗口**：当前帧 + 前 `(window-1)/2` 帧超分输出，逐帧流式融合（不需要预读后续帧）。
 
 ```bash
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --sharpen 0.5 --temporal 0.4 --window 7
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.4 --window 7
 ```
@@ -488,11 +493,11 @@ CLI 将「模型预设 + 参数（尺度/窗口/tile）+ 引擎」统一绑定�
 
 ```bash
 # 模型预设（--model）：default = Lanczos3 + 边缘锐化 + 时序融合；fast = 纯 Lanczos3
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --model fast
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --model fast
 # tile 分块：输出坐标 tile 边长（0 = 整帧，默认）；分块执行与整帧逐像素一致
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --tile 256
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --tile 256
 # 配置文件（key = value，# 注释）；显式参数 > 配置文件 > 预设默认
-main.exe upscale ... --config pipeline.cfg --config-out effective.cfg
+./moonbit-vsr upscale ... --config pipeline.cfg --config-out effective.cfg
 ```
 
 - **模型预设**：`--model default|fast`。`fast` 在用户未显式指定时强制 `sharpen=0`、`temporal=0`（纯重采样档）；显式传入的参数优先级最高。未知模型名明确报错。
@@ -587,8 +592,8 @@ tile 推理（FR-12）在超大分辨率输入下防止显存/内存溢出：三
 
 ```bash
 # 大分辨率输入（如 4096x2304 x2 → 8192x4608）用 tile 分块，不崩溃且无接缝
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --sharpen 0.5 --tile 512
-tools/run_monitored.sh main.exe upscale ... --tile 512   # 运行时采样显存峰值
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --sharpen 0.5 --tile 512
+tools/run_monitored.sh ./moonbit-vsr upscale ... --tile 512   # 运行时采样显存峰值
 ```
 
 - **显存模型**：输入帧、输出帧与（时序开启时的）历史帧为整帧缓冲；`g_mid/g_cur` 中间缓冲与 WebGPU 侧同构缓冲按 tile 尺寸分配。`--tile 0`（整帧路径）适合中小分辨率；大分辨率用 `--tile 512..1024` 可把中间缓冲峰值降到 tile 尺寸级。输出帧本身必须整帧存在（CLI 接口约束），host 内存随输出分辨率线性增长。
@@ -612,7 +617,7 @@ tools/run_monitored.sh main.exe upscale ... --tile 512   # 运行时采样显存
 CLI `--roi x,y,w,h`（源坐标像素）只对指定区域执行完整超分管线；ROI 外画面保持原始内容（bilinear 平滑重采样、无锐化无时序），输出仍为整帧放大尺寸。ROI 内的 H/V 重采样以**整帧为采样上下文**（Lanczos 7-tap 跨 ROI 边界取源像素），因此边界内容对齐、过渡自然，不产生人为截断。
 
 ```bash
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --sharpen 0.6 --roi 40,30,240,120          # 源坐标 x,y,w,h
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.3 --roi 40,30,240,120
 ```
@@ -641,7 +646,7 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.3 --roi 40,30,240,120
 
 ### 画质档位（FR-15）
 
-`--quality speed|balanced|quality`（默认 balanced）把「模型 + 锐化 + 时序 + 窗口」打包成三档参数模板，`main.exe quality` 随时打印档位模板与说明。显式 `--model/--sharpen/--temporal/--window` 与配置文件条目覆盖档位内的对应项；`scale/tile/roi/engine` 不受档位影响。优先级：显式 CLI flag > config 条目 > 档位模板 > 内置默认。
+`--quality speed|balanced|quality`（默认 balanced）把「模型 + 锐化 + 时序 + 窗口」打包成三档参数模板，`./moonbit-vsr quality` 随时打印档位模板与说明。显式 `--model/--sharpen/--temporal/--window` 与配置文件条目覆盖档位内的对应项；`scale/tile/roi/engine` 不受档位影响。优先级：显式 CLI flag > config 条目 > 档位模板 > 内置默认。
 
 | 档位 | model | sharpen | temporal | window | 说明 |
 | --- | --- | --- | --- | --- | --- |
@@ -653,9 +658,9 @@ balanced 的 temporal=0.2 是帧序列路径的默认值（单帧/raw/bench 路�
 
 ```bash
 # 画质档位（FR-15）
-main.exe quality                                            # 打印三档参数模板与说明
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --quality speed
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --quality quality \
+./moonbit-vsr quality                                            # 打印三档参数模板与说明
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --quality speed
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --quality quality \
     --sharpen 0.9                                           # 显式值覆盖档位内对应项
 tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --quality speed      # 视频管线省略可选参数时档位生效
 ```
@@ -685,7 +690,7 @@ tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --quality speed      # 视频管线省�
 
 ```bash
 # 时域稳定性开关（FR-16）
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --anti-flicker off
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --anti-flicker off
 tools/stability_demo.sh     # 三份对比样例 + 度量（mp4 输出到项目根目录，已 gitignore）
 ```
 
@@ -718,7 +723,7 @@ tools/stability_demo.sh     # 三份对比样例 + 度量（mp4 输出到项目�
 
 ```bash
 # 断点续跑（FR-17）
-main.exe upscale --in-dir frames/ --out-dir out/ --scale 2 --temporal 0.4 --window 5 --resume
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 --temporal 0.4 --window 5 --resume
 tools/ffmpeg_vsr.sh in.mp4 out_2x.mp4 2 --resume   # 中断后重跑同一命令即续
 ```
 
@@ -772,8 +777,8 @@ CLI `infer` 命令驱动示例模型端到端（打印四阶段日志，`--scale
 
 ```bash
 # 统一推理适配接口（FR-20）：示例模型端到端
-main.exe infer --in in.ppm --out out.ppm --model fixtures/models/sample_unsharp_v1.json
-main.exe infer --in in.ppm --out out.ppm --model model.json --scale 2
+./moonbit-vsr infer --in in.ppm --out out.ppm --model fixtures/models/sample_unsharp_v1.json
+./moonbit-vsr infer --in in.ppm --out out.ppm --model model.json --scale 2
 ```
 
 ```
@@ -819,7 +824,7 @@ CLI（与 FR-20 同一命令，按格式自动分发）：
 
 ```bash
 # ONNX 模型端到端（版本号/shape 自动校验，NCHW）
-main.exe infer --in in.ppm --out out.ppm --model fixtures/models/identity_nchw_v1.onnx
+./moonbit-vsr infer --in in.ppm --out out.ppm --model fixtures/models/identity_nchw_v1.onnx
 ```
 
 ```
@@ -868,8 +873,8 @@ CLI 用法：
 
 ```bash
 # 精度配置端到端（FR-22）
-main.exe infer --in in.ppm --out out.ppm --model model.json --precision fp16
-main.exe infer --in in.ppm --out out.ppm --model model.onnx --precision int8
+./moonbit-vsr infer --in in.ppm --out out.ppm --model model.json --precision fp16
+./moonbit-vsr infer --in in.ppm --out out.ppm --model model.onnx --precision int8
 ```
 
 ```
@@ -913,14 +918,14 @@ CLI 用法：
 
 ```bash
 # 注册（幂等：同字节重注册成功并修复损坏副本；异字节冲突拒绝）
-main.exe models register --model fixtures/models/sample_unsharp_v1.json \
+./moonbit-vsr models register --model fixtures/models/sample_unsharp_v1.json \
   --name sample_unsharp --version 1 --registry models
 # 清单查看（含 sha256 前缀）
-main.exe models list --registry models
+./moonbit-vsr models list --registry models
 # 全量完整性校验（任何条目失败退出码 1）
-main.exe models verify --registry models
+./moonbit-vsr models verify --registry models
 # 推理时按注册引用解析（--registry 缺省为 models/）
-main.exe infer --in in.ppm --out out.ppm --model sample_unsharp@1 --registry models
+./moonbit-vsr infer --in in.ppm --out out.ppm --model sample_unsharp@1 --registry models
 ```
 
 验收脚本 `tools/registry_matrix.sh` 实测：
@@ -955,13 +960,13 @@ CLI 用法：
 
 ```bash
 # 查看三个后端的可用状态（不可用原位报告原因）
-main.exe probe
+./moonbit-vsr probe
 # 显式指定后端；GPU 不可用时自动回退到 cpu 并打印 fallback 日志
-main.exe upscale --in in.ppm --out out.ppm --engine cuda
-main.exe upscale --in in.ppm --out out.ppm --engine webgpu
-main.exe upscale --in in.ppm --out out.ppm --engine cpu
+./moonbit-vsr upscale --in in.ppm --out out.ppm --engine cuda
+./moonbit-vsr upscale --in in.ppm --out out.ppm --engine webgpu
+./moonbit-vsr upscale --in in.ppm --out out.ppm --engine cpu
 # auto 按链选择（本机：cuda 可用 → 直接选 cuda，无 fallback 行）
-main.exe upscale --in in.ppm --out out.ppm --engine auto
+./moonbit-vsr upscale --in in.ppm --out out.ppm --engine auto
 ```
 
 ```
@@ -1002,11 +1007,11 @@ CLI 用法：
 
 ```bash
 # 序列转码批处理（每 3 帧一次推理提交）
-main.exe upscale --in-dir frames/ --out-dir out/ --temporal 0.3 --batch 3
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --temporal 0.3 --batch 3
 # 显式关闭（默认即为关闭）
-main.exe upscale --in-dir frames/ --out-dir out/ --batch 1
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --batch 1
 # bench 观察批处理吞吐
-main.exe bench --width 16 --height 12 --iters 100 --batch 3
+./moonbit-vsr bench --width 16 --height 12 --iters 100 --batch 3
 ```
 
 验收脚本 `tools/batch_matrix.sh` 实测：
@@ -1078,9 +1083,9 @@ CLI 用法：
 
 ```bash
 # 序列超分 → H.264 MP4（默认 codec）
-main.exe upscale --in-dir frames/ --out out.mp4 --engine cuda
+./moonbit-vsr upscale --in-dir frames/ --out out.mp4 --engine cuda
 # H.265 MKV
-main.exe upscale --in-raw clip.rgb24 --raw-format rgb24 --width 640 --height 360 \
+./moonbit-vsr upscale --in-raw clip.rgb24 --raw-format rgb24 --width 640 --height 360 \
   --out out.mkv --codec h265 --fps 30
 ```
 
@@ -1117,9 +1122,9 @@ CLI 用法：
 
 ```bash
 # 高质量 H.265：crf 18 + 4:4:4 采样
-main.exe upscale --in-dir frames/ --out out.mkv --codec h265 --crf 18 --pix-fmt yuv444p
+./moonbit-vsr upscale --in-dir frames/ --out out.mkv --codec h265 --crf 18 --pix-fmt yuv444p
 # 目标码率模式
-main.exe upscale --in-dir frames/ --out out.mp4 --bitrate 4M --fps 30
+./moonbit-vsr upscale --in-dir frames/ --out out.mp4 --bitrate 4M --fps 30
 ```
 
 验收脚本 `tools/param_matrix.sh` 实测：
@@ -1153,11 +1158,11 @@ CLI 用法：
 
 ```bash
 # 带音轨视频（音频重编码为 AAC，音画同步）
-main.exe upscale --in-dir frames/ --out out.mp4 --engine cuda --audio voice.aac
+./moonbit-vsr upscale --in-dir frames/ --out out.mp4 --engine cuda --audio voice.aac
 # H.265 + 音轨 + MKV
-main.exe upscale --in-dir frames/ --out out.mkv --codec h265 --audio bgm.m4a
+./moonbit-vsr upscale --in-dir frames/ --out out.mkv --codec h265 --audio bgm.m4a
 # 仅视频（默认，省略 --audio）
-main.exe upscale --in-dir frames/ --out out.mp4 --engine cuda
+./moonbit-vsr upscale --in-dir frames/ --out out.mp4 --engine cuda
 ```
 
 验收脚本 `tools/audio_matrix.sh` 实测：
@@ -1188,10 +1193,10 @@ CLI 用法：
 
 ```bash
 # 带指标的质量报告（参考帧目录与输出同分辨率）
-main.exe upscale --in-dir frames/ --out-dir out/ --engine cuda \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --engine cuda \
   --report report.json --ref-dir refs/
 # CSV 汇总（无指标）
-main.exe upscale --in-raw clip.rgb24 --width 640 --height 360 \
+./moonbit-vsr upscale --in-raw clip.rgb24 --width 640 --height 360 \
   --out-dir out/ --report summary.csv
 ```
 
@@ -1234,10 +1239,10 @@ CLI 用法：
 
 ```bash
 # VMAF + PSNR 写入同一份报告（参考帧目录与输出同分辨率）
-main.exe upscale --in-dir frames/ --out-dir out/ --engine cuda \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --engine cuda \
   --report report.json --ref-dir refs/ --vmaf
 # 显式指定后端与模型
-main.exe upscale --in-dir frames/ --out-dir out/ --engine cpu \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --engine cpu \
   --report report.csv --ref-dir refs/ \
   --vmaf --vmaf-backend ffmpeg --vmaf-model vmaf_v0.6.1
 ```
@@ -1283,10 +1288,10 @@ CLI 用法：
 
 ```bash
 # 无 GT：只提供输出帧，报告里附带定性质量提示
-main.exe upscale --in-dir frames/ --out-dir out/ --engine cpu \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --engine cpu \
   --report hints.json --quality-hints
 # 有 GT 时也可同时给提示与 PSNR
-main.exe upscale --in-dir frames/ --out-dir out/ --engine cpu \
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --engine cpu \
   --report both.json --ref-dir refs/ --quality-hints
 ```
 

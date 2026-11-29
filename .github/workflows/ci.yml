@@ -21,6 +21,7 @@ jobs:
     env:
       MOONVSR_BIN: ${{ github.workspace }}/_build/native/debug/build/cmd/main/main.exe
       MOONVSR_API_BIN: ${{ github.workspace }}/_build/native/debug/build/cmd/api/api.exe
+      MOONVSR_WASM: ${{ github.workspace }}/_build/wasm/debug/build/cmd/wasm/wasm.wasm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -68,9 +69,15 @@ jobs:
           # have neither a CUDA device nor a usable WebGPU adapter.
           for pkg in src/core src/codec src/api src/infer src/onnx cmd/main cmd/wasm; do
             echo "::group::moon test $pkg"
-            moon test --target native -p "moonvsr/$pkg"
+            moon test --target native --package "moonvsr/$pkg"
             echo "::endgroup::"
           done
+
+      - name: Build wasm target
+        run: moon build --target wasm cmd/wasm
+
+      - name: FR-26 wasm acceptance
+        run: bash tools/wasm_matrix.sh
 
       - name: Install ffmpeg
         run: |
@@ -114,10 +121,14 @@ jobs:
             echo
             echo "== environment =="
             uname -a || true
-            ffmpeg -version 2>/dev/null | head -3 || true
+            echo "node: $(node --version 2>/dev/null || echo missing)"
+            echo "ffmpeg: $(ffmpeg -version 2>/dev/null | head -1 || echo missing)"
+            ffmpeg -hide_banner -filters 2>/dev/null | grep -w libvmaf \
+              || echo "(ffmpeg has no libvmaf; FR-41 uses the stub backend)"
             echo
             echo "== build artifacts =="
             find _build/native/debug/build -maxdepth 3 -type f -name "*.exe" -print 2>/dev/null || true
+            find _build/wasm -maxdepth 4 -type f -name "*.wasm" -print 2>/dev/null || true
           } > ci-diagnostics.txt
 
       - name: Upload failure diagnostics
