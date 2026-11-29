@@ -1014,6 +1014,7 @@ test "quality report json shape with and without metrics (FR-33)" {
     vmaf_model: "",
     timing,
     metrics,
+    hints: None,
   }
   let text = report.to_json().stringify()
   inspect(text.contains("\"config\":{\"model\":\""), content="true")
@@ -1029,6 +1030,7 @@ test "quality report json shape with and without metrics (FR-33)" {
     vmaf_model: "",
     timing,
     metrics: None,
+    hints: None,
   }
   inspect(bare.to_json().stringify().contains("\"metrics\":null"), content="true")
 }
@@ -1052,6 +1054,7 @@ test "quality report csv row flattens config/timing/metrics (FR-33)" {
       fps: 142.8,
     },
     metrics: None,
+    hints: None,
   }
   let csv = report.to_csv()
   let lines = csv.split("\n").to_array()
@@ -1144,6 +1147,7 @@ test "quality report includes vmaf score and config (FR-41)" {
         frames: 4,
       }),
     }),
+    hints: None,
   }
   let text = report.to_json().stringify()
   inspect(text.contains("\"vmaf\":\"ffmpeg\""), content="true")
@@ -1186,4 +1190,100 @@ test "vmaf temp stream append writes rgb24 payload (FR-41)" {
   @codec.vmaf_temp_append(path, img)
   inspect(@fs.read_file(path).length(), content="12")
   @codec.vmaf_temp_remove(path)
+}
+
+///|
+test "hint collector produces advisory levels (FR-42)" {
+  let c = HintCollector::create()
+  inspect(c.hints() is None, content="true")
+  let checker = @core.Image::blank(32, 32)
+  for y in 0..<32 {
+    for x in 0..<32 {
+      let v = if (x + y) % 2 == 0 { 235 } else { 20 }
+      checker.set_rgb(x, y, v, v, v)
+    }
+  }
+  c.add(checker)
+  let h = match c.hints() {
+    Some(v) => v
+    None => fail("hints should not be empty")
+  }
+  inspect(h.sharpness, content="high")
+  inspect(h.compression_artifacts, content="low")
+  inspect(h.summary.contains("sharp detail"), content="true")
+}
+
+///|
+test "quality report serializes hints only when enabled (FR-42)" {
+  let cfg = resolve_config(["moonvsr", "upscale"], 0.2)
+  let timing = ReportTiming::{
+    total_ms: 42UL,
+    frames: 4,
+    avg_ms: 10UL,
+    min_ms: 8UL,
+    max_ms: 12UL,
+    fps: 100.0,
+  }
+  let base = QualityReport::{
+    cfg,
+    codec: "h264",
+    video_fps: 24,
+    is_video: false,
+    vmaf_backend: "off",
+    vmaf_model: "",
+    timing,
+    metrics: None,
+    hints: None,
+  }
+  inspect(base.to_json().stringify().contains("\"hints\""), content="false")
+  inspect(
+    base.to_csv().split("\n").to_array()[0].split(",").length(),
+    content="29",
+  )
+  let hinted = QualityReport::{
+    cfg,
+    codec: "h264",
+    video_fps: 24,
+    is_video: false,
+    vmaf_backend: "off",
+    vmaf_model: "",
+    timing,
+    metrics: None,
+    hints: Some(ReportHints::{
+      sharpness: "high",
+      compression_artifacts: "low",
+      summary: "sharp detail; no obvious compression artifacts",
+    }),
+  }
+  let text = hinted.to_json().stringify()
+  inspect(text.contains("\"hints\":{"), content="true")
+  inspect(text.contains("\"sharpness\":\"high\""), content="true")
+  inspect(text.contains("\"compression_artifacts\":\"low\""), content="true")
+  let lines = hinted.to_csv().split("\n").to_array()
+  inspect(
+    lines[0].contains("sharpness_hint,compression_artifacts_hint"),
+    content="true",
+  )
+  inspect(lines[0].split(",").length(), content="31")
+  inspect(lines[1].split(",").length(), content="31")
+  inspect(lines[1].contains("high,low"), content="true")
+}
+
+///|
+test "quality hints flag requires report (FR-42)" {
+  inspect(
+    resolve_quality_hints(
+      ["moonvsr", "upscale", "--quality-hints", "--report", "r.json"],
+      "r.json",
+    ),
+    content="true",
+  )
+  inspect(resolve_quality_hints(["moonvsr", "upscale"], ""), content="false")
+  let failed = try {
+    ignore(resolve_quality_hints(["moonvsr", "upscale", "--quality-hints"], ""))
+    false
+  } catch {
+    msg => "\{msg}".contains("--quality-hints requires --report (FR-42)")
+  }
+  inspect(failed, content="true")
 }

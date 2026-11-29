@@ -21,6 +21,8 @@ fn usage() -> String {
     #|          [--vmaf-model vmaf_v0.6.1] requires --report + --ref-dir;
     #|          scores output frames against the references via libvmaf
     #|          and writes the score + VMAF config into the report
+    #|          no-ref hints (FR-42): [--quality-hints] adds advisory
+    #|          sharpness / compression-artifact levels (needs --report)
     #|          [--engine auto|cuda|webgpu|cpu]
     #|          FR-24 backend selection: auto tries cuda -> webgpu -> cpu;
     #|          an unavailable backend falls back with a "fallback:" log
@@ -1093,6 +1095,9 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   }
   // FR-41: VMAF bookkeeping (requires --report + --ref-dir)
   let vmaf_run = resolve_vmaf_run(args, report_path, ref_dir_opt)
+  // FR-42: no-reference hints (requires --report)
+  let quality_hints = resolve_quality_hints(args, report_path)
+  let hint_collector = HintCollector::create()
   let collector = MetricsCollector::create()
   let mut total_ms_acc = 0UL
   let mut min_ms = 0UL
@@ -1152,6 +1157,12 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       )
     }
     let outputs = processor.process_frames(inputs, options, cfg.batch)
+    // FR-42: accumulate no-reference hints from every produced frame
+    if quality_hints {
+      for oi in 0..<group.length() {
+        hint_collector.add(outputs[oi])
+      }
+    }
     // FR-30: video output streams frames into ffmpeg; frame output keeps PPM
     match video_out {
       Some(v) =>
@@ -1294,6 +1305,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
       vmaf_model,
       timing,
       metrics,
+      hints: hint_collector.hints(),
     }
     match vmaf_score {
       Some(v) =>
@@ -1302,12 +1314,25 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
         )
       None => ()
     }
+    match report.hints {
+      Some(h) =>
+        println(
+          "hints   : sharpness=\{h.sharpness}, compression_artifacts=\{h.compression_artifacts} (\{h.summary})",
+        )
+      None => ()
+    }
     write_report(report_path, report)
     let vmaf_txt = match vmaf_score {
       Some(v) => " | vmaf \{v.avg} avg"
       None => ""
     }
-    println("report  : \{report_path} (\{collector.describe()}\{vmaf_txt})")
+    let hints_txt = match report.hints {
+      Some(h) => " | hints sharpness=\{h.sharpness} artifacts=\{h.compression_artifacts}"
+      None => ""
+    }
+    println(
+      "report  : \{report_path} (\{collector.describe()}\{vmaf_txt}\{hints_txt})",
+    )
   }
   processor.release()
 }
@@ -1320,9 +1345,10 @@ fn run_upscale(args : Array[String]) -> Unit raise {
     (flag_value(args, "--ref-dir") is Some(_)) ||
     has_flag(args, "--vmaf") ||
     (flag_value(args, "--vmaf-backend") is Some(_)) ||
-    (flag_value(args, "--vmaf-model") is Some(_)) {
+    (flag_value(args, "--vmaf-model") is Some(_)) ||
+    has_flag(args, "--quality-hints") {
     raise Failure::Failure(
-      "--report/--ref-dir apply to sequence runs (--in-dir/--in-raw), and --vmaf needs a sequence run too; single-frame --out writes a PPM image",
+      "--report/--ref-dir apply to sequence runs (--in-dir/--in-raw), and --vmaf/--quality-hints need a sequence run too; single-frame --out writes a PPM image",
     )
   }
   if @codec.is_video_output(output) {
@@ -1533,6 +1559,9 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   }
   // FR-41: VMAF bookkeeping (requires --report + --ref-dir)
   let vmaf_run = resolve_vmaf_run(args, report_path, ref_dir_opt)
+  // FR-42: no-reference hints (requires --report)
+  let quality_hints = resolve_quality_hints(args, report_path)
+  let hint_collector = HintCollector::create()
   let collector = MetricsCollector::create()
   let started = @env.now()
   let mut done = 0
@@ -1582,6 +1611,10 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     for oi in 0..<group.length() {
       let gname = files[group[oi]]
       let result = outputs[oi]
+      // FR-42: accumulate no-reference hints from every produced frame
+      if quality_hints {
+        hint_collector.add(result)
+      }
       // FR-30: video output streams into ffmpeg; frame output keeps PPM
       match video_out {
         Some(v) =>
@@ -1720,6 +1753,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       vmaf_model,
       timing,
       metrics,
+      hints: hint_collector.hints(),
     }
     match vmaf_score {
       Some(v) =>
@@ -1728,12 +1762,25 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
         )
       None => ()
     }
+    match report.hints {
+      Some(h) =>
+        println(
+          "hints   : sharpness=\{h.sharpness}, compression_artifacts=\{h.compression_artifacts} (\{h.summary})",
+        )
+      None => ()
+    }
     write_report(report_path, report)
     let vmaf_txt = match vmaf_score {
       Some(v) => " | vmaf \{v.avg} avg"
       None => ""
     }
-    println("report  : \{report_path} (\{collector.describe()}\{vmaf_txt})")
+    let hints_txt = match report.hints {
+      Some(h) => " | hints sharpness=\{h.sharpness} artifacts=\{h.compression_artifacts}"
+      None => ""
+    }
+    println(
+      "report  : \{report_path} (\{collector.describe()}\{vmaf_txt}\{hints_txt})",
+    )
   }
   processor.release()
 }

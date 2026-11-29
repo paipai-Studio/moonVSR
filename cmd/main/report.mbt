@@ -27,6 +27,15 @@ pub struct ReportVmaf {
 }
 
 ///|
+/// FR-42: no-reference qualitative hints. Advisory only - these are not hard
+/// metrics and must not be treated as pass/fail thresholds.
+pub struct ReportHints {
+  sharpness : String
+  compression_artifacts : String
+  summary : String
+}
+
+///|
 /// PSNR metrics computed against a reference-frame directory; absent (None)
 /// when no reference was provided ("metrics, if computed"). FR-41 adds the
 /// optional VMAF score to the same metrics object.
@@ -40,7 +49,8 @@ pub struct ReportMetrics {
 
 ///|
 /// FR-33: one run's quality report payload. FR-41 adds the VMAF configuration
-/// (backend + model) so a report can be reproduced.
+/// (backend + model) so a report can be reproduced; FR-42 adds optional
+/// no-reference hints.
 pub struct QualityReport {
   cfg : PipelineConfig
   codec : String
@@ -50,6 +60,7 @@ pub struct QualityReport {
   vmaf_model : String
   timing : ReportTiming
   metrics : ReportMetrics?
+  hints : ReportHints?
 }
 
 ///|
@@ -126,12 +137,33 @@ fn QualityReport::metrics_json(self : QualityReport) -> Json {
 }
 
 ///|
-pub fn QualityReport::to_json(self : QualityReport) -> Json {
+/// FR-42: serializes the advisory no-reference hints.
+fn ReportHints::to_json(self : ReportHints) -> Json {
   let m : Map[String, Json] = Map::from_array([
-    ("config", self.config_json()),
-    ("timing", self.timing_json()),
-    ("metrics", self.metrics_json()),
+    ("sharpness", Json::string(self.sharpness)),
+    ("compression_artifacts", Json::string(self.compression_artifacts)),
+    ("summary", Json::string(self.summary)),
   ])
+  Json::object(m)
+}
+
+///|
+pub fn QualityReport::to_json(self : QualityReport) -> Json {
+  let m : Map[String, Json] = match self.hints {
+    Some(h) =>
+      Map::from_array([
+        ("config", self.config_json()),
+        ("timing", self.timing_json()),
+        ("metrics", self.metrics_json()),
+        ("hints", h.to_json()),
+      ])
+    None =>
+      Map::from_array([
+        ("config", self.config_json()),
+        ("timing", self.timing_json()),
+        ("metrics", self.metrics_json()),
+      ])
+  }
   Json::object(m)
 }
 
@@ -167,22 +199,39 @@ fn QualityReport::csv_metrics_row(self : QualityReport) -> String {
 }
 
 ///|
-fn report_csv_header() -> String {
-  "model,engine,scale,sharpen,temporal,antiflicker,window,tile,batch,roi,quality,fps,codec,vmaf_backend,vmaf_model,total_ms,frames,avg_ms,min_ms,max_ms,fps,vmaf_avg,vmaf_min,vmaf_max,vmaf_frames,psnr_avg_db,psnr_min_db,psnr_max_db,frames_compared"
+fn QualityReport::csv_hints_row(self : QualityReport) -> String {
+  match self.hints {
+    Some(h) => "\{h.sharpness},\{h.compression_artifacts}"
+    None => ","
+  }
+}
+
+///|
+fn report_csv_header(has_hints : Bool) -> String {
+  let base =
+    "model,engine,scale,sharpen,temporal,antiflicker,window,tile,batch,roi,quality,fps,codec,vmaf_backend,vmaf_model,total_ms,frames,avg_ms,min_ms,max_ms,fps,vmaf_avg,vmaf_min,vmaf_max,vmaf_frames,psnr_avg_db,psnr_min_db,psnr_max_db,frames_compared"
+  if has_hints {
+    base + ",sharpness_hint,compression_artifacts_hint"
+  } else {
+    base
+  }
 }
 
 ///|
 pub fn QualityReport::to_csv(self : QualityReport) -> String {
-  report_csv_header() +
-  "\n" +
-  self.csv_config_row() +
-  "," +
-  self.csv_timing_row() +
-  "," +
-  self.csv_vmaf_row() +
-  "," +
-  self.csv_metrics_row() +
-  "\n"
+  let base_row =
+    self.csv_config_row() +
+    "," +
+    self.csv_timing_row() +
+    "," +
+    self.csv_vmaf_row() +
+    "," +
+    self.csv_metrics_row()
+  let extra = match self.hints {
+    Some(_) => "," + self.csv_hints_row()
+    None => ""
+  }
+  report_csv_header(self.hints is Some(_)) + "\n" + base_row + extra + "\n"
 }
 
 ///|
@@ -269,5 +318,54 @@ pub fn MetricsCollector::describe(self : MetricsCollector) -> String {
   match self.metrics() {
     Some(m) => "psnr \{m.psnr_avg} dB avg over \{m.frames_compared} frames"
     None => "no metrics computed"
+  }
+}
+
+///|
+/// FR-42: per-run no-reference hint accumulator. Each produced frame
+/// contributes one sharpness/blockiness sample; hints() turns the averages
+/// into qualitative levels.
+pub struct HintCollector {
+  sharpness_sum : Ref[Double]
+  blockiness_sum : Ref[Double]
+  frames : Ref[Int32]
+}
+
+///|
+pub fn HintCollector::create() -> HintCollector {
+  { sharpness_sum: Ref(0.0), blockiness_sum: Ref(0.0), frames: Ref(0) }
+}
+
+///|
+pub fn HintCollector::add(
+  self : HintCollector,
+  img : @core.Image,
+) -> Unit {
+  self.sharpness_sum.val = self.sharpness_sum.val + @core.sharpness_score(img)
+  self.blockiness_sum.val = self.blockiness_sum.val + @core.blockiness_score(img)
+  self.frames.val = self.frames.val + 1
+}
+
+///|
+pub fn HintCollector::hints(self : HintCollector) -> ReportHints? {
+  let n = self.frames.val
+  if n == 0 {
+    return None
+  }
+  let sharp = self.sharpness_sum.val / n.to_double()
+  let block = self.blockiness_sum.val / n.to_double()
+  Some({
+    sharpness: @core.sharpness_hint(sharp),
+    compression_artifacts: @core.blockiness_hint(block),
+    summary: @core.hint_summary(sharp, block),
+  })
+}
+
+///|
+pub fn HintCollector::describe(self : HintCollector) -> String {
+  match self.hints() {
+    Some(h) =>
+      "sharpness \{h.sharpness}, compression artifacts \{h.compression_artifacts}"
+    None => "no hints computed"
   }
 }

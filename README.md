@@ -28,6 +28,7 @@ src/core/       纯 MoonBit 算法库（无 GPU 依赖）
   lanczos.mbt   Lanczos3 核
   resample.mbt  CPU 参考实现：上采样 / 锐化 / 时序融合
   metrics.mbt   PSNR / 最大绝对误差
+  quality_hints.mbt  无参考清晰度 / 压缩伪影定性提示（FR-42）
 src/cuda/       CUDA 后端
   vsr_cuda_bridge.c  dlopen 运行时加载，缺少 CUDA 不影响启动
   upscaler.mbt       MoonBit FFI 绑定与帧接口
@@ -1176,10 +1177,56 @@ JSON 报告示例（节选）：
 
 实测 **FR-41：12/12 通过**（本机没有带 libvmaf 的 ffmpeg，脚本自动放置一个生成 libvmaf JSON 的 ffmpeg stub，验证帧对收集、分数解析、报告序列化与全部错误路径；真实 libvmaf 分数需在安装相应 ffmpeg 的环境复核）。单元测试覆盖：libvmaf 帧级 JSON 解析（avg/min/max）、VMAF 配置/分数在 JSON 与 CSV 中的序列化、模型名过滤器注入校验、RGB24 临时流追加写入。
 
+### 无 GT 质量提示（FR-42）
+
+没有参考帧（无 GT）时，加 `--quality-hints` 让质量报告附带**定性**基础质量提示：清晰度与压缩伪影估计。它们只是提示性结论，不是硬性指标，不参与任何通过/失败判定。
+
+- **参数**：`--quality-hints`（开关），只要求 `--report`，不要求 `--ref-dir`（这正是无 GT 场景）；单帧模式、缺 `--report` 均明确拒绝；
+- **算法**：对每个输出帧在 luma 通道上计算（a）平均绝对拉普拉斯响应作为清晰度分数；（b）8×8 块边界平均梯度 / 块内平均梯度作为块效应（压缩伪影）分数；序列内取平均后分档为 `low`/`medium`/`high`；
+- **报告**：启用时 JSON 顶层增加 `hints`：`{"sharpness":"low|medium|high","compression_artifacts":"low|medium|high","summary":"..."}`；未启用时报告仍是 config/timing/metrics 三对象（FR-33 兼容），无参考时 `metrics` 仍为 `null`；CSV 启用时在末尾追加 `sharpness_hint,compression_artifacts_hint`（31 列），未启用仍为 29 列；
+- **控制台**：`hints   : sharpness=high, compression_artifacts=low (sharp detail; no obvious compression artifacts)`；`report` 行附带 hints 摘要；
+- **阈值（仅用于定性分档）**：清晰度 <8 low、<40 medium、其余 high；块效应 <1.3 low、<1.8 medium、其余 high；不同内容/分辨率下可按需调整。
+
+CLI 用法：
+
+```bash
+# 无 GT：只提供输出帧，报告里附带定性质量提示
+main.exe upscale --in-dir frames/ --out-dir out/ --engine cpu \
+  --report hints.json --quality-hints
+# 有 GT 时也可同时给提示与 PSNR
+main.exe upscale --in-dir frames/ --out-dir out/ --engine cpu \
+  --report both.json --ref-dir refs/ --quality-hints
+```
+
+JSON 报告示例（节选）：
+
+```json
+{"config":{...},"timing":{...},"metrics":null,
+ "hints":{"sharpness":"high","compression_artifacts":"low","summary":"sharp detail; no obvious compression artifacts"}}
+```
+
+验收脚本 `tools/hints_matrix.sh`：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| H01 | 无参考目录 + hints：JSON 含 hints，metrics 为 null | PASS |
+| H02 | 高清晰度帧序列 → sharpness=high | PASS |
+| H03 | 平滑帧序列 → sharpness=low | PASS |
+| H04 | 带 8×8 块边界序列 → compression_artifacts=high | PASS |
+| H05 | 未启用 hints：JSON 顶层仍是 config/timing/metrics | PASS |
+| H06 | CSV 启用 hints：31 列且 hint 列有值 | PASS |
+| H07 | `--quality-hints` 缺 `--report` 明确拒绝 | PASS |
+| H08 | 单帧模式拒绝 `--quality-hints` | PASS |
+| H09 | 与 `--ref-dir` 共存：hints 与 PSNR 同时写入 | PASS |
+| H10 | 未启用 hints 的 CSV 仍为 29 列 | PASS |
+
+实测 **FR-42：10/10 通过**（用高清晰棋盘、平滑渐变、8×8 块边界合成帧验证清晰度/压缩伪影分档，以及 JSON/CSV 序列化与错误路径）。单元测试覆盖：清晰度/块效应分数可区分合成帧、分档阈值、hints 序列化（启用/未启用）、`--quality-hints` 需要 `--report`。
+
 ## 环境说明与限制
 
 - 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。（2026-11-26 更新：安装 ffmpeg 时顺带升级 mesa 后 llvmpipe Vulkan 可用，WebGPU 后端恢复可用，`probe` 现报告 `[available]`；backend_matrix 已改为动态探测两种环境形态。）
 - 输入为 PPM 序列，视频封装/解码由 ffmpeg 承担。
 - VMAF（FR-41）要求 PATH 中有以 `--enable-libvmaf` 构建的 ffmpeg；缺失时 `--vmaf` 在启动阶段明确报错，`tools/vmaf_matrix.sh` 在没有真实后端时改用 stub 验证链路。
+- FR-42 的清晰度/压缩伪影提示为定性分档，阈值只用于生成提示文本，不作为质量通过标准。
 - 时序融合未使用运动估计/光流，依赖邻域钳制抑制拖影。
 - 可扩展方向：批量帧/异步流水重叠 H2D-D2H、FP16 计算、把锐化与时序合并进垂直 pass、接入 ESPCN/FSRCNN 权重做 CNN 推理。

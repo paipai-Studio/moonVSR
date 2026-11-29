@@ -283,7 +283,7 @@ LOG="$WORK/v08.txt"
 if "$BIN" upscale --in "$SEQ/in/f_000.ppm" --out "$WORK/v8.ppm" --engine cpu \
       --vmaf > "$LOG" 2>&1; then
   report_fail V08 "single-frame vmaf rejected" "FAIL (accepted)"
-elif grep -Fq -- "--vmaf needs a sequence run" "$LOG"; then
+elif grep -Fq -- "--vmaf/--quality-hints need a sequence run" "$LOG"; then
   report_pass V08 "single-frame vmaf rejected" "PASS (explicit error)"
 else
   report_fail V08 "single-frame vmaf rejected" "FAIL (wrong rejection)"
