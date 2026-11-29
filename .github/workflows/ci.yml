@@ -97,6 +97,12 @@ jobs:
       - name: FR-33 report acceptance
         run: bash tools/report_matrix.sh
 
+      - name: FR-30/31/32 output acceptance
+        run: |
+          bash tools/encode_matrix.sh
+          bash tools/param_matrix.sh
+          bash tools/audio_matrix.sh
+
       - name: FR-41 VMAF acceptance
         run: bash tools/vmaf_matrix.sh
 
