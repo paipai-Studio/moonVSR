@@ -127,6 +127,9 @@ jobs:
       - name: FR-54 SDK acceptance
         run: bash tools/sdk_matrix.sh
 
+      - name: NFR acceptance
+        run: bash tools/nfr_matrix.sh
+
       - name: Collect failure diagnostics
         if: failure()
         shell: bash

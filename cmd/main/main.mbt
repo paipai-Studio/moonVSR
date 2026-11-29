@@ -35,7 +35,9 @@ fn usage() -> String {
     #|  bench [--width 320] [--height 180] [--scale 2] [--iters 10]
     #|  quality                                 print the FR-15 quality preset table
     #|  infer --in <in.ppm> --out <out.ppm> --model <model.json|model.onnx>
-    #|        [--scale N] [--precision fp32|fp16|int8]
+    #|        [--scale N] [--precision fp32|fp16|int8] [--model-sha256 <hex>]
+    #|                                          NFR-12 hashes the model before
+    #|                                          loading; --model-sha256 pins it
     #|                                          run the unified inference adapter
     #|                                          interface (load -> set_input -> run ->
     #|                                          release); FR-21 adds ONNX model loading
@@ -79,6 +81,11 @@ fn usage() -> String {
     #|                          are skipped, truncated/corrupt ones are re-rendered;
     #|                          the causal history is warmed up so the output
     #|                          matches an uninterrupted run pixel-for-pixel
+    #|
+    #|fault tolerance (NFR-11), applies to --in-dir:
+    #|  --skip-errors           skip a frame whose decode/inference fails, log it,
+    #|                          and finish the remaining frames (exit 0 when at
+    #|                          least one frame succeeded)
     #|
     #|pipeline config (FR-12), applies to every upscale/bench command:
     #|  --model default|fast   operator preset; fast = pure Lanczos3 (sharpen/temporal 0
@@ -936,6 +943,11 @@ fn save_config_if_requested(cfg : PipelineConfig, args : Array[String]) -> Unit 
 
 ///|
 fn run_upscale_raw(args : Array[String]) -> Unit raise {
+  if has_flag(args, "--skip-errors") {
+    raise Failure::Failure(
+      "--skip-errors is only supported with --in-dir (NFR-11); raw inputs are not frame-isolated",
+    )
+  }
   let input = required_flag(args, "--in-raw")
   // FR-30: --out with an .mp4/.mkv extension encodes the sequence into a
   // video (mutually exclusive with --out-dir frame output).
@@ -1589,10 +1601,12 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   let started = @env.now()
   let mut done = 0
   let mut skipped = 0
+  let mut failed = 0
   let mut warmed = false
   let mut total_ms : UInt64 = 0UL
   let mut min_ms : UInt64 = 0UL
   let mut max_ms : UInt64 = 0UL
+  let skip_errors = has_flag(args, "--skip-errors")
   let mut idx = 0
   while idx < total {
     if resume_on && plan[idx] {
@@ -1618,9 +1632,12 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     // FR-25: collect the next group of consecutive pending frames so they go
     // through one batched inference call (batch=1 or a fallback engine keeps
     // the per-frame path via process_frames).
+    // NFR-11: --skip-errors processes one frame at a time so a decode or
+    // inference failure only drops that frame instead of aborting the run.
+    let eff_batch = if skip_errors { 1 } else { cfg.batch }
     let group : Array[Int32] = []
     let mut g = idx
-    while g < total && group.length() < cfg.batch {
+    while g < total && group.length() < eff_batch {
       if !(resume_on && plan[g]) {
         group.push(g)
       }
@@ -1628,13 +1645,53 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     }
     let group_started = @env.now()
     let inputs : Array[@core.Image] = []
+    let names : Array[String] = []
     for gi in 0..<group.length() {
       let gname = files[group[gi]]
-      inputs.push(@core.parse_ppm(@fs.read_file(input_dir + "/" + gname)))
+      let decoded = try {
+        Some(@core.parse_ppm(@fs.read_file(input_dir + "/" + gname)))
+      } catch {
+        e =>
+          if skip_errors {
+            failed = failed + 1
+            log_warn("frame \{group[gi] + 1}/\{total} | skipped: \{e}")
+            None
+          } else {
+            raise e
+          }
+      }
+      match decoded {
+        Some(img) => {
+          inputs.push(img)
+          names.push(gname)
+        }
+        None => ()
+      }
     }
-    let outputs = processor.process_frames(inputs, options, cfg.batch)
-    for oi in 0..<group.length() {
-      let gname = files[group[oi]]
+    if inputs.length() == 0 {
+      idx = g
+      continue
+    }
+    let mut outputs : Array[@core.Image] = []
+    let mut inference_ok = true
+    try {
+      outputs = processor.process_frames(inputs, options, eff_batch)
+    } catch {
+      e =>
+        if skip_errors {
+          failed = failed + 1
+          log_warn("frame \{idx + 1}/\{total} | skipped: \{e}")
+          inference_ok = false
+        } else {
+          raise e
+        }
+    }
+    if !inference_ok {
+      idx = g
+      continue
+    }
+    for oi in 0..<names.length() {
+      let gname = names[oi]
       let result = outputs[oi]
       // FR-42: accumulate no-reference hints from every produced frame
       if quality_hints {
@@ -1715,8 +1772,9 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   } else {
     ""
   }
+  let fail_txt = if failed > 0 { " | \{failed} failed" } else { "" }
   log_info(
-    "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{cfg.scale}\{skip_txt}",
+    "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{cfg.scale}\{skip_txt}\{fail_txt}",
   )
   match (video_out, encoder) {
     (Some(v), Some(e)) => {
@@ -1974,6 +2032,29 @@ fn run_infer(args : Array[String]) -> Unit raise {
     None => "models"
   }
   let model_path = resolve_model_arg(model_ref, registry_dir)
+  // NFR-12: hash the model file before loading it; --model-sha256 pins the
+  // expected digest so a swapped/tampered model is rejected before parsing.
+  let model_bytes = try {
+    @fs.read_file(model_path)
+  } catch {
+    e => raise Failure::Failure("cannot read model file \{model_path}: \{e}")
+  }
+  let model_sha = @infer.sha256_digest(model_bytes)
+  match flag_value(args, "--model-sha256") {
+    Some(expected) => {
+      if !@infer.is_sha256_hex(expected) {
+        raise Failure::Failure(
+          "invalid --model-sha256: \"\{expected}\" (expected 64 lowercase hex chars)",
+        )
+      }
+      if expected != model_sha {
+        raise Failure::Failure(
+          "model sha256 mismatch for \{model_path}: expected \{expected}, got \{model_sha}",
+        )
+      }
+    }
+    None => ()
+  }
   let scale_flag = int_flag(args, "--scale", 0)
   let precision_s = match flag_value(args, "--precision") {
     Some(v) => v
@@ -1985,6 +2066,7 @@ fn run_infer(args : Array[String]) -> Unit raise {
   println("input   : \{input} (\{image.width}x\{image.height})")
   println("adapter : " + binding.adapter.describe())
   println("model   : \{binding.detail} from \{model_path}")
+  println("sha256  : \{model_sha}")
   println("precision: \{precision.describe()}")
   let started = @env.now()
   let input_tensor = if binding.nchw {

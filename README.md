@@ -71,6 +71,7 @@ cmd/api/        本地 HTTP API 可执行入口（moonbit-vsr-api）
 cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 按格式分发到适配器）
 cmd/wasm/       Wasm 精简管线入口（FR-26）
 docs/http_api.md  本地 HTTP API 接口文档
+docs/nfr.md       NFR 验收记录（性能/资源/稳定性/安全/兼容性）
 tools/          demo、视频管线、运行监控、各 FR 验收矩阵脚本
 fixtures/       测试样本（fixtures/models/ 为 FR-20/21/22 示例模型文件）
 ```
@@ -110,6 +111,7 @@ moon build --target native --release
 - 构建 wasm 目标并执行 FR-26 验收（`tools/wasm_matrix.sh`，Node.js + `moonrun`），校验 wasm 产物与 native 输出逐字节一致；
 - 执行推理层验收 FR-20/21/22/23（`infer/onnx/precision/registry_matrix.sh`，纯 CPU 示例模型、零 GPU 依赖，合计约 2 秒）；
 - 执行 FR-54 SDK 验收（`tools/sdk_matrix.sh`，纯 CPU 示例模型，零 GPU/ffmpeg 依赖）；
+- 执行 NFR 汇总验收（`tools/nfr_matrix.sh`；性能类目标在托管 runner 上输出 MEASURE/SKIP，资源/稳定性/安全用例为硬断言）；
 - 安装 ffmpeg 后执行 FR-12/30/31/32/33/40/41/42/50/51/52/53 验收脚本（FR-41 在无 libvmaf 时自动使用 stub；FR-30~33 的显式 `--engine cuda` 用例在 runner 上走 FR-24 回退路径，断言的输出属性与引擎无关）；
 - 失败时上传 `ci-diagnostics.txt`（git 状态、MoonBit/Node/ffmpeg 版本与 libvmaf 可用性、native/wasm 构建产物列表）。
 
@@ -1539,6 +1541,39 @@ _build/native/release/build/examples/sdk_upscale/sdk_upscale.exe \
 | S09 | 缺参数打印 usage 并非零退出 | PASS |
 
 实测 **FR-54：9/9 通过**（纯 CPU 示例模型）。单元测试覆盖：Session 加载/推理/尺寸校验/幂等释放与释放后报错、一次性与文件/目录辅助 API、空目录与缺失模型错误路径。
+
+### 非功能验收（NFR）
+
+非功能目标、测试环境、实测数值与未达标项统一记录在 [`docs/nfr.md`](docs/nfr.md)，可执行验收为 `tools/nfr_matrix.sh`（性能类目标按“实测值 + MEASURE”呈现，不把硬件差异当作功能回归）。
+
+```bash
+moon build --target native --release
+bash tools/nfr_matrix.sh
+```
+
+关键结论（本机：Linux + NVIDIA A16 + `sample_unsharp_v1` 基线模型）：
+
+| ID | 状态 | 说明 |
+| --- | --- | --- |
+| NFR-01/02 | GPU 达标（x4 约 53–66 FPS、单帧 15 ms）；CPU 未达标 | CPU 后端是 Lanczos3 参考实现，不是 INT8 模型推理 |
+| NFR-03 | 达标 | `--version` 约 5–10 ms；含模型单帧 <10 ms |
+| NFR-04 | 未达标 | 基线重采样相对 Bicubic +0.82 dB / +0.013 SSIM；需学习型模型 |
+| NFR-05 | 达标 | anti-flicker 帧间 MAD 41.8 → 32.3；`tools/stability_demo.sh` 提供主观样例 |
+| NFR-06 | 达标 | 1080p 输出 CPU RSS ≤39 MB；CUDA `--tile 512` 显存 84 MiB |
+| NFR-07/08/10 | 部分达标 | 无主动内存阈值；macOS/Windows 未在 CI 验证；8 h 长测提供方法未执行 |
+| NFR-09/12/13 | 达标 | 旧配置/模型格式兼容策略、加载前 SHA-256（`--model-sha256`）、wasm 只用宿主传入路径 |
+| NFR-11 | 达标 | `--skip-errors`（`--in-dir`）：坏帧记录后继续，摘要含 failed 计数 |
+| NFR-14/15 | 达标 | 单测 + 30 余个矩阵脚本；错误/日志/配置字段统一文档（含本文档） |
+
+新增的两个容错/安全参数：
+
+```bash
+# NFR-11: 单帧解码/推理失败时跳过并记录，其余帧继续（批量在该模式下退化为逐帧）
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --skip-errors
+# NFR-12: 加载前固定模型摘要（64 位小写 hex），不匹配直接拒绝
+./moonbit-vsr infer --in in.ppm --out out.ppm --model model.json \
+  --model-sha256 6b9a59be...6177fc
+```
 
 ## 环境说明与限制
 
