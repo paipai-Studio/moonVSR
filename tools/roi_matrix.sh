@@ -80,10 +80,22 @@ PYEOF
 
 md5_file() { md5sum "$1" | cut -d' ' -f1; }
 
-if [ ! -f "$SAMPLE" ]; then
+sample_ok() {
+  local f="$1" err="$WORK/sample_check.err"
+  [ -s "$f" ] || return 1
+  ffmpeg -v error -i "$f" -f null - 2>"$err" || return 1
+  [ -s "$err" ] && return 1
+  return 0
+}
+
+if sample_ok "$SAMPLE"; then
+  echo "[cache] reuse $SAMPLE" >&2
+else
   echo "[gen] 320x180 / 30fps / 2s sample -> $SAMPLE"
+  rm -f "$SAMPLE"
   ffmpeg -v error -y -f lavfi -i testsrc2=size=320x180:rate=30 -t 2 \
-    -pix_fmt yuv420p -c:v libx264 -crf 18 "$SAMPLE"
+    -pix_fmt yuv420p -c:v libx264 -crf 18 "$SAMPLE" \
+    || { rm -f "$SAMPLE"; echo "failed to generate sample" >&2; exit 1; }
 fi
 
 IN="$WORK/in"

@@ -246,6 +246,8 @@ tools/onnx_matrix.sh              # FR-21 ONNX 加载与版本号/shape 自动�
 tools/precision_matrix.sh         # FR-22 FP32/FP16/INT8 精度切换与输出标识
 ```
 
+所有 `tools/*_matrix.sh` 的 fixtures 样本统一由脚本自动生成并缓存复用：复用前先做全片解码校验，样本损坏或与期望参数不符（FR-02 六项全量比对、FR-05 校验帧数与分辨率）时自动重建，生成失败即清理残留，部分脚本另提供 `--regen/--force` 强制重建。
+
 `tools/test_cases.sh` 用例一览：
 
 | ID | 场景 | 期望 |
