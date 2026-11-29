@@ -17,6 +17,10 @@ fn usage() -> String {
     #|          (re-encoded to AAC, -shortest keeps audio/video in sync)
     #|          quality report (FR-33): [--report report.json|report.csv]
     #|          writes config + timing (+ PSNR metrics with [--ref-dir dir])
+    #|          VMAF (FR-41): [--vmaf] [--vmaf-backend ffmpeg]
+    #|          [--vmaf-model vmaf_v0.6.1] requires --report + --ref-dir;
+    #|          scores output frames against the references via libvmaf
+    #|          and writes the score + VMAF config into the report
     #|          [--engine auto|cuda|webgpu|cpu]
     #|          FR-24 backend selection: auto tries cuda -> webgpu -> cpu;
     #|          an unavailable backend falls back with a "fallback:" log
@@ -1087,6 +1091,8 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     }
     None => None
   }
+  // FR-41: VMAF bookkeeping (requires --report + --ref-dir)
+  let vmaf_run = resolve_vmaf_run(args, report_path, ref_dir_opt)
   let collector = MetricsCollector::create()
   let mut total_ms_acc = 0UL
   let mut min_ms = 0UL
@@ -1184,6 +1190,11 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
           let rname = "out_" + zero_pad(group[oi], 6) + ".ppm"
           let ref_img = @core.parse_ppm(@fs.read_file(rd + "/" + rname))
           collector.compare(outputs[oi], ref_img, rname)
+          // FR-41: feed the same pair to the VMAF backend
+          match vmaf_run {
+            Some(vr) => vr.record(outputs[oi], ref_img)
+            None => ()
+          }
         }
       None => ()
     }
@@ -1229,6 +1240,19 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   )
   // FR-33: quality report (JSON/CSV)
   if report_path != "" {
+    // FR-41: score the recorded frame pairs and fold VMAF into the report
+    let vmaf_score = match vmaf_run {
+      Some(vr) => vr.finish(width * cfg.scale, height * cfg.scale, video_fps)
+      None => None
+    }
+    let vmaf_backend = match vmaf_run {
+      Some(vr) => vr.backend
+      None => "off"
+    }
+    let vmaf_model = match vmaf_run {
+      Some(vr) => vr.model
+      None => ""
+    }
     let timing = ReportTiming::{
       total_ms: total_ms_acc,
       frames: done,
@@ -1241,16 +1265,49 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
         0.0
       },
     }
+    let metrics = match collector.metrics() {
+      Some(m) =>
+        Some(ReportMetrics::{
+          psnr_avg: m.psnr_avg,
+          psnr_min: m.psnr_min,
+          psnr_max: m.psnr_max,
+          frames_compared: m.frames_compared,
+          vmaf: match vmaf_score {
+            Some(v) =>
+              Some(ReportVmaf::{
+                avg: v.avg,
+                min: v.min,
+                max: v.max,
+                frames: v.frames,
+              })
+            None => None
+          },
+        })
+      None => None
+    }
     let report = QualityReport::{
       cfg,
       codec: @codec.Codec::parse(codec_flag).label(),
       video_fps,
       is_video: true,
+      vmaf_backend,
+      vmaf_model,
       timing,
-      metrics: collector.metrics(),
+      metrics,
+    }
+    match vmaf_score {
+      Some(v) =>
+        println(
+          "vmaf    : \{v.describe()} (backend=\{vmaf_backend} model=\{vmaf_model})",
+        )
+      None => ()
     }
     write_report(report_path, report)
-    println("report  : \{report_path} (\{collector.describe()})")
+    let vmaf_txt = match vmaf_score {
+      Some(v) => " | vmaf \{v.avg} avg"
+      None => ""
+    }
+    println("report  : \{report_path} (\{collector.describe()}\{vmaf_txt})")
   }
   processor.release()
 }
@@ -1260,9 +1317,12 @@ fn run_upscale(args : Array[String]) -> Unit raise {
   let input = required_flag(args, "--in")
   let output = required_flag(args, "--out")
   if (flag_value(args, "--report") is Some(_)) ||
-    (flag_value(args, "--ref-dir") is Some(_)) {
+    (flag_value(args, "--ref-dir") is Some(_)) ||
+    has_flag(args, "--vmaf") ||
+    (flag_value(args, "--vmaf-backend") is Some(_)) ||
+    (flag_value(args, "--vmaf-model") is Some(_)) {
     raise Failure::Failure(
-      "--report/--ref-dir apply to sequence runs (--in-dir/--in-raw); single-frame --out writes a PPM image",
+      "--report/--ref-dir apply to sequence runs (--in-dir/--in-raw), and --vmaf needs a sequence run too; single-frame --out writes a PPM image",
     )
   }
   if @codec.is_video_output(output) {
@@ -1471,6 +1531,8 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     }
     None => None
   }
+  // FR-41: VMAF bookkeeping (requires --report + --ref-dir)
+  let vmaf_run = resolve_vmaf_run(args, report_path, ref_dir_opt)
   let collector = MetricsCollector::create()
   let started = @env.now()
   let mut done = 0
@@ -1551,11 +1613,13 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       match ref_dir_opt {
         Some(rd) => {
           let rname = rd + "/" + gname
-          collector.compare(
-            result,
-            @core.parse_ppm(@fs.read_file(rname)),
-            gname,
-          )
+          let ref_img = @core.parse_ppm(@fs.read_file(rname))
+          collector.compare(result, ref_img, gname)
+          // FR-41: feed the same pair to the VMAF backend
+          match vmaf_run {
+            Some(vr) => vr.record(result, ref_img)
+            None => ()
+          }
         }
         None => ()
       }
@@ -1606,6 +1670,19 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
   }
   // FR-33: quality report (JSON/CSV)
   if report_path != "" {
+    // FR-41: score the recorded frame pairs and fold VMAF into the report
+    let vmaf_score = match vmaf_run {
+      Some(vr) => vr.finish(expect_w, expect_h, video_fps)
+      None => None
+    }
+    let vmaf_backend = match vmaf_run {
+      Some(vr) => vr.backend
+      None => "off"
+    }
+    let vmaf_model = match vmaf_run {
+      Some(vr) => vr.model
+      None => ""
+    }
     let timing = ReportTiming::{
       total_ms,
       frames: done,
@@ -1614,16 +1691,49 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
       max_ms,
       fps,
     }
+    let metrics = match collector.metrics() {
+      Some(m) =>
+        Some(ReportMetrics::{
+          psnr_avg: m.psnr_avg,
+          psnr_min: m.psnr_min,
+          psnr_max: m.psnr_max,
+          frames_compared: m.frames_compared,
+          vmaf: match vmaf_score {
+            Some(v) =>
+              Some(ReportVmaf::{
+                avg: v.avg,
+                min: v.min,
+                max: v.max,
+                frames: v.frames,
+              })
+            None => None
+          },
+        })
+      None => None
+    }
     let report = QualityReport::{
       cfg,
       codec: @codec.Codec::parse(codec_flag).label(),
       video_fps,
       is_video: video_out is Some(_),
+      vmaf_backend,
+      vmaf_model,
       timing,
-      metrics: collector.metrics(),
+      metrics,
+    }
+    match vmaf_score {
+      Some(v) =>
+        println(
+          "vmaf    : \{v.describe()} (backend=\{vmaf_backend} model=\{vmaf_model})",
+        )
+      None => ()
     }
     write_report(report_path, report)
-    println("report  : \{report_path} (\{collector.describe()})")
+    let vmaf_txt = match vmaf_score {
+      Some(v) => " | vmaf \{v.avg} avg"
+      None => ""
+    }
+    println("report  : \{report_path} (\{collector.describe()}\{vmaf_txt})")
   }
   processor.release()
 }

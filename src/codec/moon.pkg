@@ -1,11 +1,14 @@
 import {
   "moonvsr/src/core",
+  "moonbitlang/x/fs",
   "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
 }
 
 options(
-  "native-stub": [ "ffmpeg_encoder.c" ],
+  "native-stub": [ "ffmpeg_encoder.c", "vmaf_bridge.c" ],
   targets: {
     "encoder.mbt": [ "native" ],
+    "vmaf.mbt": [ "native" ],
   },
 )

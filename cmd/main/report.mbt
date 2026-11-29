@@ -17,22 +17,37 @@ pub struct ReportTiming {
 }
 
 ///|
+/// FR-41: VMAF score computed by the selected backend; absent (None) unless
+/// `--vmaf` was requested and at least one frame pair was scored.
+pub struct ReportVmaf {
+  avg : Double
+  min : Double
+  max : Double
+  frames : Int32
+}
+
+///|
 /// PSNR metrics computed against a reference-frame directory; absent (None)
-/// when no reference was provided ("metrics, if computed").
+/// when no reference was provided ("metrics, if computed"). FR-41 adds the
+/// optional VMAF score to the same metrics object.
 pub struct ReportMetrics {
   psnr_avg : Double
   psnr_min : Double
   psnr_max : Double
   frames_compared : Int32
+  vmaf : ReportVmaf?
 }
 
 ///|
-/// FR-33: one run's quality report payload.
+/// FR-33: one run's quality report payload. FR-41 adds the VMAF configuration
+/// (backend + model) so a report can be reproduced.
 pub struct QualityReport {
   cfg : PipelineConfig
   codec : String
   video_fps : Int32
   is_video : Bool
+  vmaf_backend : String
+  vmaf_model : String
   timing : ReportTiming
   metrics : ReportMetrics?
 }
@@ -61,6 +76,8 @@ fn QualityReport::config_json(self : QualityReport) -> Json {
     ("quality", Json::string(self.cfg.quality)),
     ("fps", Json::number(self.video_fps.to_double())),
     ("codec", Json::string(self.codec)),
+    ("vmaf", Json::string(self.vmaf_backend)),
+    ("vmaf_model", Json::string(self.vmaf_model)),
   ])
   Json::object(m)
 }
@@ -83,11 +100,24 @@ fn QualityReport::timing_json(self : QualityReport) -> Json {
 fn QualityReport::metrics_json(self : QualityReport) -> Json {
   match self.metrics {
     Some(m) => {
+      let vmaf = match m.vmaf {
+        Some(v) => {
+          let vo : Map[String, Json] = Map::from_array([
+            ("avg", Json::number(v.avg)),
+            ("min", Json::number(v.min)),
+            ("max", Json::number(v.max)),
+            ("frames", Json::number(v.frames.to_double())),
+          ])
+          Json::object(vo)
+        }
+        None => Json::null()
+      }
       let o : Map[String, Json] = Map::from_array([
         ("psnr_avg_db", Json::number(m.psnr_avg)),
         ("psnr_min_db", Json::number(m.psnr_min)),
         ("psnr_max_db", Json::number(m.psnr_max)),
         ("frames_compared", Json::number(m.frames_compared.to_double())),
+        ("vmaf", vmaf),
       ])
       Json::object(o)
     }
@@ -107,12 +137,24 @@ pub fn QualityReport::to_json(self : QualityReport) -> Json {
 
 ///|
 fn QualityReport::csv_config_row(self : QualityReport) -> String {
-  "\{self.cfg.model},\{self.cfg.engine},\{self.cfg.scale},\{self.cfg.sharpen},\{self.cfg.temporal},\{self.cfg.antiflicker},\{self.cfg.window},\{self.cfg.tile},\{self.cfg.batch},\{roi_config_text(self.cfg.roi)},\{self.cfg.quality},\{self.video_fps},\{self.codec}"
+  "\{self.cfg.model},\{self.cfg.engine},\{self.cfg.scale},\{self.cfg.sharpen},\{self.cfg.temporal},\{self.cfg.antiflicker},\{self.cfg.window},\{self.cfg.tile},\{self.cfg.batch},\{roi_config_text(self.cfg.roi)},\{self.cfg.quality},\{self.video_fps},\{self.codec},\{self.vmaf_backend},\{self.vmaf_model}"
 }
 
 ///|
 fn QualityReport::csv_timing_row(self : QualityReport) -> String {
   "\{self.timing.total_ms},\{self.timing.frames},\{self.timing.avg_ms},\{self.timing.min_ms},\{self.timing.max_ms},\{self.timing.fps}"
+}
+
+///|
+fn QualityReport::csv_vmaf_row(self : QualityReport) -> String {
+  match self.metrics {
+    Some(m) =>
+      match m.vmaf {
+        Some(v) => "\{v.avg},\{v.min},\{v.max},\{v.frames}"
+        None => ",,,"
+      }
+    None => ",,,"
+  }
 }
 
 ///|
@@ -126,7 +168,7 @@ fn QualityReport::csv_metrics_row(self : QualityReport) -> String {
 
 ///|
 fn report_csv_header() -> String {
-  "model,engine,scale,sharpen,temporal,antiflicker,window,tile,batch,roi,quality,fps,codec,total_ms,frames,avg_ms,min_ms,max_ms,fps,psnr_avg_db,psnr_min_db,psnr_max_db,frames_compared"
+  "model,engine,scale,sharpen,temporal,antiflicker,window,tile,batch,roi,quality,fps,codec,vmaf_backend,vmaf_model,total_ms,frames,avg_ms,min_ms,max_ms,fps,vmaf_avg,vmaf_min,vmaf_max,vmaf_frames,psnr_avg_db,psnr_min_db,psnr_max_db,frames_compared"
 }
 
 ///|
@@ -136,6 +178,8 @@ pub fn QualityReport::to_csv(self : QualityReport) -> String {
   self.csv_config_row() +
   "," +
   self.csv_timing_row() +
+  "," +
+  self.csv_vmaf_row() +
   "," +
   self.csv_metrics_row() +
   "\n"
@@ -216,6 +260,7 @@ pub fn MetricsCollector::metrics(self : MetricsCollector) -> ReportMetrics? {
     psnr_min: min_v,
     psnr_max: max_v,
     frames_compared: s.length(),
+    vmaf: None,
   })
 }
 

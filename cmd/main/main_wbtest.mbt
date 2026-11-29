@@ -1003,12 +1003,15 @@ test "quality report json shape with and without metrics (FR-33)" {
     psnr_min: 40.1,
     psnr_max: 44.9,
     frames_compared: 6,
+    vmaf: None,
   })
   let report = QualityReport::{
     cfg,
     codec: "h264",
     video_fps: 24,
     is_video: true,
+    vmaf_backend: "off",
+    vmaf_model: "",
     timing,
     metrics,
   }
@@ -1022,6 +1025,8 @@ test "quality report json shape with and without metrics (FR-33)" {
     codec: "h264",
     video_fps: 24,
     is_video: false,
+    vmaf_backend: "off",
+    vmaf_model: "",
     timing,
     metrics: None,
   }
@@ -1036,6 +1041,8 @@ test "quality report csv row flattens config/timing/metrics (FR-33)" {
     codec: "h264",
     video_fps: 24,
     is_video: true,
+    vmaf_backend: "off",
+    vmaf_model: "",
     timing: ReportTiming::{
       total_ms: 42UL,
       frames: 6,
@@ -1086,4 +1093,97 @@ test "metrics collector accumulates and clamps psnr (FR-33)" {
     msg => "\{msg}".contains("reference frame f_001.ppm")
   }
   inspect(failed, content="true")
+}
+
+///|
+test "vmaf report parser averages frame scores (FR-41)" {
+  let text =
+    "{\"frames\":[{\"frameNum\":0,\"metrics\":{\"vmaf\":90.0}},{\"frameNum\":1,\"metrics\":{\"vmaf\":80.0}}],\"pooled_metrics\":{\"vmaf\":{\"min\":80.0,\"max\":90.0,\"mean\":85.0}}}"
+  let score = @codec.parse_vmaf_report(text)
+  inspect(score.frames, content="2")
+  inspect(score.avg, content="85")
+  inspect(score.min, content="80")
+  inspect(score.max, content="90")
+  // a frame without the vmaf metric is rejected with frame context
+  let failed = try {
+    ignore(@codec.parse_vmaf_report("{\"frames\":[{\"metrics\":{}}]}"))
+    false
+  } catch {
+    msg => "\{msg}".contains("frame #0")
+  }
+  inspect(failed, content="true")
+}
+
+///|
+test "quality report includes vmaf score and config (FR-41)" {
+  let cfg = resolve_config(["moonvsr", "upscale"], 0.2)
+  let report = QualityReport::{
+    cfg,
+    codec: "h264",
+    video_fps: 24,
+    is_video: true,
+    vmaf_backend: "ffmpeg",
+    vmaf_model: "vmaf_v0.6.1",
+    timing: ReportTiming::{
+      total_ms: 42UL,
+      frames: 4,
+      avg_ms: 10UL,
+      min_ms: 8UL,
+      max_ms: 12UL,
+      fps: 100.0,
+    },
+    metrics: Some(ReportMetrics::{
+      psnr_avg: 42.5,
+      psnr_min: 40.1,
+      psnr_max: 44.9,
+      frames_compared: 4,
+      vmaf: Some(ReportVmaf::{
+        avg: 88.5,
+        min: 87.0,
+        max: 90.0,
+        frames: 4,
+      }),
+    }),
+  }
+  let text = report.to_json().stringify()
+  inspect(text.contains("\"vmaf\":\"ffmpeg\""), content="true")
+  inspect(text.contains("\"vmaf_model\":\"vmaf_v0.6.1\""), content="true")
+  inspect(text.contains("\"vmaf\":{\"avg\":88.5"), content="true")
+  let csv = report.to_csv()
+  let lines = csv.split("\n").to_array()
+  inspect(
+    lines[0].contains("vmaf_avg,vmaf_min,vmaf_max,vmaf_frames"),
+    content="true",
+  )
+  inspect(lines[0].split(",").length(), content="29")
+  inspect(lines[1].split(",").length(), content="29")
+  inspect(lines[1].contains("vmaf_v0.6.1"), content="true")
+  inspect(lines[1].contains("88.5"), content="true")
+}
+
+///|
+test "vmaf model validation rejects filter metacharacters (FR-41)" {
+  inspect(validate_vmaf_model("vmaf_v0.6.1"), content="vmaf_v0.6.1")
+  let failed = try {
+    ignore(validate_vmaf_model("vmaf:model"))
+    false
+  } catch {
+    msg => "\{msg}".contains("invalid VMAF model")
+  }
+  inspect(failed, content="true")
+}
+
+///|
+test "vmaf temp stream append writes rgb24 payload (FR-41)" {
+  let path = "/tmp/moonvsr_vmaf_test_\{@env.now()}.rgb"
+  @codec.vmaf_temp_reset(path)
+  let img = @core.Image::blank(2, 2)
+  for y in 0..<2 {
+    for x in 0..<2 {
+      img.set_rgb(x, y, x * 40, y * 50, 90)
+    }
+  }
+  @codec.vmaf_temp_append(path, img)
+  inspect(@fs.read_file(path).length(), content="12")
+  @codec.vmaf_temp_remove(path)
 }

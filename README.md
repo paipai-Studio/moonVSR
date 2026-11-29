@@ -48,6 +48,10 @@ src/onnx/       ONNX 模型加载（FR-21）
   proto.mbt         最小 protobuf wire-format 读写器
   model.mbt         ModelProto 解析 + 版本号/shape 自动校验
   adapter.mbt       OnnxAdapter（统一接口实现）+ NCHW 桥接
+src/codec/      视频编码 / 质量后端
+  encoder.mbt       ffmpeg 编码、码控与音轨封装（FR-30/31/32）
+  vmaf.mbt          VMAF 后端编排、libvmaf JSON 解析（FR-41）
+  vmaf_bridge.c     临时 RGB24 流写入 / 后端命令执行（FR-41）
 cmd/main/       命令行入口（--engine auto|cuda|webgpu；infer 按格式分发到适配器）
 tools/          demo、视频管线、运行监控、各 FR 验收矩阵脚本
 fixtures/       测试样本（fixtures/models/ 为 FR-20/21/22 示例模型文件）
@@ -1121,11 +1125,61 @@ JSON 报告示例（节选）：
 | R09 | 单帧模式拒绝 --report | PASS |
 | R10 | 回归：无 --report 的运行不受影响 | PASS |
 
-实测 **FR-33：10/10 通过**。单元测试覆盖：JSON 结构（含/无 metrics 的 null 语义）、CSV 扁平行（23 列表头 + 空列）、MetricsCollector 累计与 PSNR 上限钳制、ref 尺寸不符的明确报错。
+实测 **FR-33：10/10 通过**。单元测试覆盖：JSON 结构（含/无 metrics 的 null 语义）、CSV 扁平行（29 列表头 + 空列）、MetricsCollector 累计与 PSNR 上限钳制、ref 尺寸不符的明确报错。
+
+### VMAF 质量评估（FR-41）
+
+序列模式加 `--vmaf` 时，质量报告在 PSNR 之外输出 **VMAF 分数与计算配置**。VMAF 由可插拔后端计算；当前后端为 `ffmpeg`，即 ffmpeg 的 libvmaf 滤镜（ffmpeg 需以 `--enable-libvmaf` 构建）。
+
+- **参数**：`--vmaf`（开关）、`--vmaf-backend ffmpeg`（默认，当前唯一后端）、`--vmaf-model vmaf_v0.6.1`（默认）；`--vmaf` 必须配合 `--report` 与 `--ref-dir`，单独出现的 `--vmaf-backend/--vmaf-model` 明确拒绝；
+- **数据流**：运行中把每对“参考帧/输出帧”以 RGB24 追加到 `/tmp/moonvsr_vmaf_<ts>_*.rgb`，结束后一次调用 `ffmpeg ... -lavfi '[0:v][1:v]libvmaf=model=version=<model>:log_fmt=json:log_path=...'`，解析帧级 JSON 分数后删除临时流；参考帧尺寸沿用 FR-33 的“尺寸不符 + 帧名上下文”校验；
+- **报告字段**：JSON `config.vmaf`（`off`/`ffmpeg`）、`config.vmaf_model`，`metrics.vmaf`（`avg`/`min`/`max`/`frames`，未启用为 `null`）；CSV 在配置段追加 `vmaf_backend,vmaf_model`、在指标段追加 `vmaf_avg,vmaf_min,vmaf_max,vmaf_frames`，共 29 列；
+- **控制台**：`vmaf    : 88.5 avg / 87.0 min / 90.0 max over 4 frames (backend=ffmpeg model=vmaf_v0.6.1)`；`report` 行追加 ` | vmaf <avg> avg`；
+- **错误路径**：ffmpeg 不在 PATH、非法 backend/model、缺 `--report`/`--ref-dir`、后端非零退出（提示检查 libvmaf）均明确报错。
+
+CLI 用法：
+
+```bash
+# VMAF + PSNR 写入同一份报告（参考帧目录与输出同分辨率）
+main.exe upscale --in-dir frames/ --out-dir out/ --engine cuda \
+  --report report.json --ref-dir refs/ --vmaf
+# 显式指定后端与模型
+main.exe upscale --in-dir frames/ --out-dir out/ --engine cpu \
+  --report report.csv --ref-dir refs/ \
+  --vmaf --vmaf-backend ffmpeg --vmaf-model vmaf_v0.6.1
+```
+
+JSON 报告示例（节选）：
+
+```json
+{"config":{"model":"default","engine":"cpu","scale":2,...,"vmaf":"ffmpeg","vmaf_model":"vmaf_v0.6.1"},
+ "timing":{"total_ms":3,"frames":4,...},
+ "metrics":{"psnr_avg_db":28.1,...,"vmaf":{"avg":88.5,"min":87.0,"max":90.0,"frames":4}}}
+```
+
+验收脚本 `tools/vmaf_matrix.sh`：
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| V01 | JSON 报告含 VMAF 分数 + 配置，PSNR 同时保留 | PASS |
+| V02 | 显式 `--vmaf-model` 写入报告，控制台输出 backend/model | PASS |
+| V03 | 未启用 `--vmaf` → `config.vmaf=off`、`metrics.vmaf=null` | PASS |
+| V04 | CSV 报告 vmaf 配置列 + 分数列（29 列） | PASS |
+| V05 | `--vmaf` 缺 `--report` 明确拒绝 | PASS |
+| V06 | `--vmaf` 缺 `--ref-dir` 明确拒绝 | PASS |
+| V07 | 非法 VMAF 后端明确拒绝（列出 available） | PASS |
+| V08 | 单帧模式拒绝 `--vmaf` | PASS |
+| V09 | 后端非零退出明确报错（含 libvmaf 提示） | PASS |
+| V10 | ffmpeg 不在 PATH 明确报错 | PASS |
+| V11 | `--vmaf-model` 缺 `--vmaf` 明确拒绝 | PASS |
+| V12 | 回归：无 `--vmaf/--report` 的序列运行不受影响 | PASS |
+
+实测 **FR-41：12/12 通过**（本机没有带 libvmaf 的 ffmpeg，脚本自动放置一个生成 libvmaf JSON 的 ffmpeg stub，验证帧对收集、分数解析、报告序列化与全部错误路径；真实 libvmaf 分数需在安装相应 ffmpeg 的环境复核）。单元测试覆盖：libvmaf 帧级 JSON 解析（avg/min/max）、VMAF 配置/分数在 JSON 与 CSV 中的序列化、模型名过滤器注入校验、RGB24 临时流追加写入。
 
 ## 环境说明与限制
 
 - 本机 NVIDIA A16 的 **Vulkan ICD 不可用**（容器未暴露 GPU 给 Vulkan），WebGPU adapter 请求失败（`WgpuRequestAdapterFailed`，无 llvmpipe 软件后端可拿），所以 WebGPU 后端在本机不可用；CUDA 路径可正常访问 GPU，`--engine auto` 默认选中 CUDA。FR-24 起 WebGPU 不可用时自动回退（`fallback:` 日志 + cpu 兜底），`probe` 会原位报告该状态。（2026-11-26 更新：安装 ffmpeg 时顺带升级 mesa 后 llvmpipe Vulkan 可用，WebGPU 后端恢复可用，`probe` 现报告 `[available]`；backend_matrix 已改为动态探测两种环境形态。）
 - 输入为 PPM 序列，视频封装/解码由 ffmpeg 承担。
+- VMAF（FR-41）要求 PATH 中有以 `--enable-libvmaf` 构建的 ffmpeg；缺失时 `--vmaf` 在启动阶段明确报错，`tools/vmaf_matrix.sh` 在没有真实后端时改用 stub 验证链路。
 - 时序融合未使用运动估计/光流，依赖邻域钳制抑制拖影。
 - 可扩展方向：批量帧/异步流水重叠 H2D-D2H、FP16 计算、把锐化与时序合并进垂直 pass、接入 ESPCN/FSRCNN 权重做 CNN 推理。
