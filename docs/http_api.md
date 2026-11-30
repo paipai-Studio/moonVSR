@@ -184,7 +184,7 @@ curl -sS http://127.0.0.1:8080/v1/jobs/<id>/output -o result.ppm
 ### GET /health
 
 ```json
-{"status":"ok","version":"0.1.0","jobs":3,"max_jobs":4,"work_dir":".moonvsr-api"}
+{"status":"ok","version":"0.1.1","jobs":3,"max_jobs":4,"work_dir":".moonvsr-api"}
 ```
 
 ## 失败与结果

@@ -94,8 +94,8 @@ fi
 # C03: version
 TOTAL=$((TOTAL + 1))
 LOG="$WORK/c03.txt"
-if "$CLI" --version > "$LOG" 2>&1 && grep -Fq "moonbit-vsr 0.1.0" "$LOG"; then
-  report_pass C03 "--version prints version" "PASS (moonbit-vsr 0.1.0)"
+if "$CLI" --version > "$LOG" 2>&1 && grep -Fq "moonbit-vsr 0.1.1" "$LOG"; then
+  report_pass C03 "--version prints version" "PASS (moonbit-vsr 0.1.1)"
 else
   report_fail C03 "--version prints version" "FAIL"
 fi

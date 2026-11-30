@@ -142,7 +142,7 @@ health = wait_health()
 
 def case_a01():
     assert health["status"] == "ok", health
-    assert health["version"] == "0.1.0", health
+    assert health["version"] == "0.1.1", health
     assert health["max_jobs"] == 2, health
     return "PASS (ok / max_jobs=2)"
 report("A01", "/health reports status", True, "PASS (ok / max_jobs=2)")

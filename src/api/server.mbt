@@ -438,7 +438,7 @@ pub fn JobManager::list_json(self : JobManager) -> Json {
 pub fn JobManager::health_json(self : JobManager) -> Json {
   let m : Map[String, Json] = Map::from_array([
     ("status", Json::string("ok")),
-    ("version", Json::string("0.1.0")),
+    ("version", Json::string("0.1.1")),
     ("jobs", Json::number(self.jobs.length().to_double())),
     ("max_jobs", Json::number(self.config.max_jobs.to_double())),
     ("work_dir", Json::string(self.config.work_dir)),
@@ -659,7 +659,7 @@ async fn handle_request(
     if verb == "GET" {
       let m : Map[String, Json] = Map::from_array([
         ("name", Json::string("moonbit-vsr local API")),
-        ("version", Json::string("0.1.0")),
+        ("version", Json::string("0.1.1")),
         ("docs", Json::string("/openapi.json")),
         ("endpoints", Json::array([
           Json::string("GET /health"),

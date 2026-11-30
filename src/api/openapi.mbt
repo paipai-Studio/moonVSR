@@ -22,7 +22,7 @@ fn parse_openapi_json() -> Json {
     #|  "openapi": "3.0.3",
     #|  "info": {
     #|    "title": "moonbit-vsr local API",
-    #|    "version": "0.1.0",
+    #|    "version": "0.1.1",
     #|    "description": "Optional local HTTP API for submitting moonbit-vsr upscale jobs, polling status, and fetching results. Every job runs in an isolated work directory and child process."
     #|  },
     #|  "paths": {

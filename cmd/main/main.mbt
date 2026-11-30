@@ -2235,7 +2235,7 @@ fn main {
     return
   }
   if command == "version" || command == "--version" {
-    println("moonbit-vsr 0.1.0")
+    println("moonbit-vsr 0.1.1")
     return
   }
   if has_flag(args, "--help") || has_flag(args, "-h") {
