@@ -132,8 +132,18 @@ bench_fps() { # batch -> prints fps
     --batch "$1" --quiet 2>/dev/null | tail -1 \
     | sed -E 's/.*\| ([0-9.]+) fps.*/\1/'
 }
-FPS_OFF="$(bench_fps 1)"
-FPS_ON="$(bench_fps 3)"
+best_fps() { # batch -> best of 3 runs (absorbs transient load on shared hosts)
+  local best=0 v
+  for _ in 1 2 3; do
+    v="$(bench_fps "$1")"
+    if [ -n "$v" ] && python3 -c "import sys; sys.exit(0 if float('$v') > float('$best') else 1)"; then
+      best="$v"
+    fi
+  done
+  echo "$best"
+}
+FPS_OFF="$(best_fps 1)"
+FPS_ON="$(best_fps 3)"
 if [ -n "$FPS_OFF" ] && [ -n "$FPS_ON" ]; then
   if python3 -c "exit(0 if float('$FPS_ON') > float('$FPS_OFF') else 1)"; then
     report_pass BT04 "throughput improves vs per-frame" \

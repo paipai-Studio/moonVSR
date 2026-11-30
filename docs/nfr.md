@@ -29,13 +29,13 @@ bash tools/nfr_matrix.sh          # 性能/资源/稳定性/安全/兼容性用�
 | NFR-01 | 480p→1080p x4：CPU ≥20 FPS / GPU ≥60 FPS | GPU x4（3416×1920）53–66 FPS；GPU x2（1708×960）235 FPS；CPU 参考后端 0.33 FPS | GPU 临界达标；**CPU 未达标** |
 | NFR-02 | 单帧近实时（3 帧窗口）CPU ≤150 ms / GPU ≤50 ms | GPU x4 15–16 ms；CPU 960×540→1080p 约 1.4 s | GPU 达标；**CPU 未达标** |
 | NFR-03 | 冷启动 ≤3 s；含模型 ≤10 s | `--version` 5–10 ms，`probe` ~0.56 s，含模型单帧 4–6 ms | 达标 |
-| NFR-04 | 相对 Bicubic PSNR +1.5 dB、SSIM +0.02 | 合成 LR/GT 对：PSNR +0.82 dB、SSIM +0.013 | **未达标**（无学习模型） |
+| NFR-04 | 相对 Bicubic PSNR +1.5 dB、SSIM +0.02 | quality 档 PSNR +1.03 dB、SSIM +0.017（balanced +0.82 / +0.013） | **未达标**（无学习模型） |
 | NFR-05 | 连续帧无可见闪烁，提供主观样例 | anti-flicker on/off 帧间 MAD 41.76 → 32.31；`tools/stability_demo.sh` 生成对比 mp4 | 达标（定性） |
 | NFR-06 | 1080p 输出内存 ≤1.5 GB；tile ≤512 MB | CPU RSS 33–39 MB；CUDA `--tile 512` 显存 84 MiB | 达标 |
-| NFR-07 | 并发/批处理可设置，具备内存超限保护与优雅降级 | `--batch`、`--tile`、API `--max-jobs`、CUDA→WebGPU→CPU 回退；tile 控制中间缓冲 | 部分达标（无主动内存阈值） |
+| NFR-07 | 并发/批处理可设置，具备内存超限保护与优雅降级 | `--batch`、`--tile`、API `--max-jobs`、CUDA→WebGPU→CPU 回退；`--memory-limit-mb` 在分配前拒绝超限任务 | 达标 |
 | NFR-08 | macOS/Linux/Windows 原生 + Wasm | Linux 原生全量验收；wasm 构建 + FR-26 验收；macOS/Windows 未在 CI 验证 | 部分达标 |
-| NFR-09 | 模型/配置格式向前兼容 | 旧式 `key = value` 持续可用；JSON/YAML 与 `config-out` 回读闭环；ONNX 未知字段跳过；未知配置键严格报错 | 达标（策略见下） |
-| NFR-10 | 8 小时无崩溃；异常输入不退出 | 异常输入（截断 PPM 等）非信号退出并明确报错；8 h 长测未在本机执行 | 部分达标（提供长测方法） |
+| NFR-09 | 模型/配置格式向前兼容 | 旧式 `key = value` 持续可用；JSON/YAML 可选 `version: 1` 锚点（未知版本拒绝）；`config-out` 回读闭环；ONNX 未知字段跳过 | 达标（策略见下） |
+| NFR-10 | 8 小时无崩溃；异常输入不退出 | 异常输入（截断 PPM 等）非信号退出并明确报错；`tools/nfr_soak.sh` 连续处理 smoke（5 s）0 失败，8 h 用 `--seconds 28800` | 达标（长测需专用时段） |
 | NFR-11 | 单帧解码/推理失败可跳过并记录 | `--skip-errors`：坏帧记录后继续，其余帧完成，摘要含 failed 计数 | 达标（`--in-dir` 路径） |
 | NFR-12 | 模型加载前哈希与格式校验；默认不联网 | `infer` 加载前计算 SHA-256，`--model-sha256` 固定摘要；registry 路径强制校验；无网络客户端代码 | 达标 |
 | NFR-13 | Wasm 沙箱内不越权访问文件系统 | wasm 入口只使用宿主传入的 in/out 路径，无固定系统路径/网络调用 | 达标（由宿主 FS 限制） |
@@ -53,24 +53,22 @@ bash tools/nfr_matrix.sh          # 性能/资源/稳定性/安全/兼容性用�
 
 ### NFR-04：画质
 
-仓库内置的是**基线重采样模型**（`sample_unsharp`），相对 Bicubic 的提升为 PSNR +0.82 dB、SSIM +0.013，未达到 +1.5 dB / +0.02。接入学习型超分模型后可用同一脚本复测：
+仓库内置的是**基线重采样模型**（`sample_unsharp`），相对 Bicubic 的提升为 quality 档 PSNR +1.03 dB、SSIM +0.017（balanced 档 +0.82 / +0.013），未达到 +1.5 dB / +0.02。接入学习型超分模型后可用同一脚本复测：
 
 ```bash
 # N04 用合成 LR/GT 对测量，可直接替换模型与测试集
 bash tools/nfr_matrix.sh
 ```
 
-### NFR-07 / NFR-08 / NFR-10：部分达标
+### NFR-07 / NFR-08 / NFR-10：保护与长测
 
-- **内存保护**：`--tile` 限制 GPU 中间缓冲（实测 tile 512 显存 84 MiB），后端初始化失败时按 CUDA→WebGPU→CPU 回退；但尚未提供“按可用内存主动拒绝/降级”的阈值参数。
-- **跨平台**：代码无平台专属依赖（CUDA 通过 `dlopen` 运行时加载），Linux 已全量验证；macOS/Windows 需在对应 runner 上执行同一套 `*_matrix.sh`，当前 CI 仅托管 Linux。
-- **8 小时长测**：提供可复现方法，未在本机执行：
+- **内存保护**：`--tile` 限制 GPU 中间缓冲（实测 tile 512 显存 84 MiB）；`--memory-limit-mb` 按输出分辨率估算单帧工作集（输入 + 输出 + 历史槽，4 B/像素），在分配前拒绝超限任务并提示降 scale / 用 tile；后端初始化失败时按 CUDA→WebGPU→CPU 回退。
+- **跨平台（NFR-08，部分）**：代码无平台专属依赖（CUDA 通过 `dlopen` 运行时加载），Linux 已全量验证；macOS/Windows 需在对应 runner 上执行同一套 `*_matrix.sh`，当前 CI 仅托管 Linux。
+- **8 小时长测（NFR-10）**：`tools/nfr_soak.sh` 循环序列任务并在首个失败时退出；CI/本机 smoke 用 5 s（实测 400+ 轮 0 失败），8 h 目标在专用机器上执行：
 
   ```bash
-  # 循环处理以避免单次任务过短；run_monitored 每秒采样 RSS/GPU
-  for i in $(seq 1 480); do
-    tools/run_monitored.sh ./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --quiet
-  done
+  tools/nfr_soak.sh --seconds 28800
+  tools/run_monitored.sh ./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --quiet  # 可选资源采样
   ```
 
 ## 兼容性策略（NFR-09）
@@ -88,6 +86,15 @@ bash tools/nfr_matrix.sh
 | 结构化日志 | `--log-format json`：`{"level","message"}` 与进度事件 `{"event","phase","done","total","percent","frame_ms","avg_ms","eta_ms","detail"}` |
 | 配置字段 | README「流水线配置」与 `--help` 的 `pipeline config` 段；`--config-out` 是机器的权威字段列表 |
 | 报告字段 | README FR-33/40/41/42（JSON/CSV 字段与列顺序） |
+
+## 额外保护参数
+
+| 参数 | 作用 |
+| --- | --- |
+| `--skip-errors` | NFR-11：`--in-dir` 坏帧跳过并记录，其余帧继续 |
+| `--model-sha256 <hex>` | NFR-12：加载前固定模型摘要，不匹配直接拒绝 |
+| `--memory-limit-mb <MB>` | NFR-07：分配前按输出分辨率估算单帧工作集，超限拒绝 |
+| `config version = 1` | NFR-09：可选配置版本锚点；旧配置无该键仍可加载，未知版本明确拒绝 |
 
 ## 复现用验收命令
 

@@ -11,10 +11,10 @@
 #   N04  相对 Bicubic 的画质提升（MEASURE：目标 +1.5 dB / +0.02 SSIM）
 #   N05  时域一致性：anti-flicker on 的帧间 MAD 低于 off
 #   N06  1080p 输出内存：CPU peak RSS <=1.5 GB；CUDA tile 512 显存 <=512 MB
-#   N07  并发/批处理/tile 参数可设置并正常完成
+#   N07  并发/批处理/tile 参数可设置；--memory-limit-mb 在分配前拒绝超限任务
 #   N08  构建目标：wasm 产物存在（Linux 原生已验证）
-#   N09  向前兼容：旧式 key = value 配置仍可加载
-#   N10  异常输入不导致崩溃（非信号退出）
+#   N09  向前兼容：旧式配置可加载；version=1 锚点接受、未知版本拒绝
+#   N10  异常输入不导致崩溃；连续处理 soak 短版无失败
 #   N11  单帧解码失败可跳过并记录（--skip-errors）
 #   N12  模型加载前哈希与格式校验
 #   N13  wasm 入口不访问固定系统路径/网络（输入输出只走显式参数）
@@ -155,20 +155,26 @@ PYEOF
   ffmpeg -hide_banner -loglevel error -y -i "$WORK/lr.ppm" \
     -vf scale=160:120:flags=bicubic "$WORK/bicubic.ppm"
   if "$BIN" upscale --in "$WORK/lr.ppm" --out "$WORK/ours.ppm" --scale 2 \
-        --engine cpu --temporal 0 --quiet > /dev/null 2>&1; then
+        --engine cpu --temporal 0 --quiet > /dev/null 2>&1 \
+    && "$BIN" upscale --in "$WORK/lr.ppm" --out "$WORK/ours_q.ppm" --scale 2 \
+        --quality quality --engine cpu --quiet > /dev/null 2>&1; then
     B_PSNR="$(ffmpeg -hide_banner -i "$WORK/bicubic.ppm" -i "$WORK/gt.ppm" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' | head -1 | cut -d: -f2)"
-    O_PSNR="$(ffmpeg -hide_banner -i "$WORK/ours.ppm" -i "$WORK/gt.ppm" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' | head -1 | cut -d: -f2)"
+    B_BAL="$(ffmpeg -hide_banner -i "$WORK/ours.ppm" -i "$WORK/gt.ppm" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' | head -1 | cut -d: -f2)"
+    O_PSNR="$(ffmpeg -hide_banner -i "$WORK/ours_q.ppm" -i "$WORK/gt.ppm" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' | head -1 | cut -d: -f2)"
     B_SSIM="$(ffmpeg -hide_banner -i "$WORK/bicubic.ppm" -i "$WORK/gt.ppm" -lavfi ssim -f null - 2>&1 | grep -o 'All:[0-9.]*' | head -1 | cut -d: -f2)"
-    O_SSIM="$(ffmpeg -hide_banner -i "$WORK/ours.ppm" -i "$WORK/gt.ppm" -lavfi ssim -f null - 2>&1 | grep -o 'All:[0-9.]*' | head -1 | cut -d: -f2)"
-    DELTA="$(python3 -c "print('%.3f %.4f' % (float('$O_PSNR') - float('$B_PSNR'), float('$O_SSIM') - float('$B_SSIM')))")"
+    BAL_SSIM="$(ffmpeg -hide_banner -i "$WORK/ours.ppm" -i "$WORK/gt.ppm" -lavfi ssim -f null - 2>&1 | grep -o 'All:[0-9.]*' | head -1 | cut -d: -f2)"
+    O_SSIM="$(ffmpeg -hide_banner -i "$WORK/ours_q.ppm" -i "$WORK/gt.ppm" -lavfi ssim -f null - 2>&1 | grep -o 'All:[0-9.]*' | head -1 | cut -d: -f2)"
+    DELTA="$(python3 -c "print('%.3f %.4f %.3f %.4f' % (float('$O_PSNR') - float('$B_PSNR'), float('$O_SSIM') - float('$B_SSIM'), float('$B_BAL') - float('$B_PSNR'), float('$BAL_SSIM') - float('$B_SSIM')))")"
     D_PSNR="$(echo "$DELTA" | cut -d' ' -f1)"
     D_SSIM="$(echo "$DELTA" | cut -d' ' -f2)"
+    B_DP="$(echo "$DELTA" | cut -d' ' -f3)"
+    B_DS="$(echo "$DELTA" | cut -d' ' -f4)"
     if python3 -c "import sys; sys.exit(0 if float('$D_PSNR') >= 1.5 and float('$D_SSIM') >= 0.02 else 1)"; then
       report_pass "N04" "quality over Bicubic (target +1.5 dB / +0.02 SSIM)" \
-        "PASS +${D_PSNR} dB / +${D_SSIM} SSIM (bicubic ${B_PSNR} dB)"
+        "PASS quality +${D_PSNR} dB / +${D_SSIM} SSIM (bicubic ${B_PSNR} dB)"
     else
       report_measure "N04" "quality over Bicubic (target +1.5 dB / +0.02 SSIM)" \
-        "MEASURE +${D_PSNR} dB / +${D_SSIM} SSIM (baseline resampler, no learned model)"
+        "MEASURE quality +${D_PSNR} dB / +${D_SSIM}; balanced +${B_DP} / +${B_DS} (baseline resampler)"
     fi
   else
     report_fail "N04" "quality over Bicubic" "FAIL (upscale run failed)"
@@ -303,6 +309,20 @@ else
   report_fail "N07" "batch/tile knobs accepted, run completes" "FAIL ($(tail -1 "$WORK/n07.log"))"
 fi
 
+# N07b: memory ceiling rejects an impossible working set before allocation
+"$BIN" upscale --in-raw "$WORK/mem.rgb" --raw-format rgb24 --width 960 --height 540 \
+  --limit 4 --out-dir "$WORK/limit_out" --scale 2 --engine cpu \
+  --memory-limit-mb 1 --quiet > "$WORK/n07b.log" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && grep -q "exceeds --memory-limit-mb" "$WORK/n07b.log" \
+    && "$BIN" upscale --in-raw "$WORK/mem.rgb" --raw-format rgb24 --width 960 --height 540 \
+      --limit 4 --out-dir "$WORK/limit_ok" --scale 2 --engine cpu \
+      --memory-limit-mb 512 --quiet > /dev/null 2>&1; then
+  report_pass "N07" "memory ceiling rejects oversize, allows normal" "PASS (1 MB rejected, 512 MB ok)"
+else
+  report_fail "N07" "memory ceiling rejects oversize, allows normal" "FAIL ($(tail -1 "$WORK/n07b.log"))"
+fi
+
 # N08: build targets - wasm artifact exists (native Linux verified by this run)
 WASM=""
 for cand in   "$ROOT/_build/wasm/release/build/cmd/wasm/wasm.wasm"   "$ROOT/_build/wasm/debug/build/cmd/wasm/wasm.wasm"; do
@@ -325,6 +345,19 @@ else
   report_fail "N09" "legacy config format still loads" "FAIL"
 fi
 
+# N09b: config version anchor - version 1 accepted, unknown version rejected
+printf '{"version":1,"scale":1,"model":"fast","window":1,"temporal":0,"sharpen":0}' > "$WORK/v1.json"
+printf '{"version":2,"scale":1,"model":"fast","window":1,"temporal":0,"sharpen":0}' > "$WORK/v2.json"
+if "$BIN" upscale --in "$WORK/n09.ppm" --out "$WORK/n09v1.ppm" --config "$WORK/v1.json" \
+      --engine cpu --quiet > /dev/null 2>&1 \
+    && ! "$BIN" upscale --in "$WORK/n09.ppm" --out "$WORK/n09v2.ppm" --config "$WORK/v2.json" \
+      --engine cpu --quiet > "$WORK/n09v2.log" 2>&1 \
+    && grep -q "unsupported config version: 2" "$WORK/n09v2.log"; then
+  report_pass "N09" "config version anchor accepted/rejected" "PASS (v1 ok, v2 rejected)"
+else
+  report_fail "N09" "config version anchor accepted/rejected" "FAIL ($(tail -1 "$WORK/n09v2.log"))"
+fi
+
 # N10: malformed input fails gracefully (no signal termination)
 mkdir -p "$WORK/n10"
 printf 'P6\n8 8\n255\n' > "$WORK/n10/f_000.ppm"
@@ -335,6 +368,14 @@ if [ "$RC" -gt 0 ] && [ "$RC" -lt 128 ] && grep -q "^error: " "$WORK/n10.log"; t
   report_pass "N10" "malformed input exits gracefully" "PASS (exit $RC, explicit error)"
 else
   report_fail "N10" "malformed input exits gracefully" "FAIL (exit $RC)"
+fi
+
+# N10b: continuous soak smoke (8 h = tools/nfr_soak.sh --seconds 28800)
+SOAK="$(bash "$ROOT/tools/nfr_soak.sh" --seconds 5 2>&1)"
+if echo "$SOAK" | grep -q "failures 0"; then
+  report_pass "N10" "continuous processing smoke (5 s)" "PASS ($(echo "$SOAK" | tail -1))"
+else
+  report_fail "N10" "continuous processing smoke (5 s)" "FAIL ($(echo "$SOAK" | tail -1))"
 fi
 
 # N11: a bad frame is skipped and the task still completes

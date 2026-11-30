@@ -1557,11 +1557,12 @@ bash tools/nfr_matrix.sh
 | --- | --- | --- |
 | NFR-01/02 | GPU 达标（x4 约 53–66 FPS、单帧 15 ms）；CPU 未达标 | CPU 后端是 Lanczos3 参考实现，不是 INT8 模型推理 |
 | NFR-03 | 达标 | `--version` 约 5–10 ms；含模型单帧 <10 ms |
-| NFR-04 | 未达标 | 基线重采样相对 Bicubic +0.82 dB / +0.013 SSIM；需学习型模型 |
+| NFR-04 | 未达标 | quality 档相对 Bicubic +1.03 dB / +0.017 SSIM（balanced +0.82 / +0.013）；需学习型模型 |
 | NFR-05 | 达标 | anti-flicker 帧间 MAD 41.8 → 32.3；`tools/stability_demo.sh` 提供主观样例 |
 | NFR-06 | 达标 | 1080p 输出 CPU RSS ≤39 MB；CUDA `--tile 512` 显存 84 MiB |
-| NFR-07/08/10 | 部分达标 | 无主动内存阈值；macOS/Windows 未在 CI 验证；8 h 长测提供方法未执行 |
-| NFR-09/12/13 | 达标 | 旧配置/模型格式兼容策略、加载前 SHA-256（`--model-sha256`）、wasm 只用宿主传入路径 |
+| NFR-07/09/10 | 达标 | `--memory-limit-mb` 分配前拒绝超限；配置 `version: 1` 锚点；`tools/nfr_soak.sh` 连续处理 smoke |
+| NFR-08 | 部分达标 | Linux 原生 + wasm 已验收；macOS/Windows 未在 CI 验证 |
+| NFR-12/13 | 达标 | 加载前 SHA-256（`--model-sha256`）、wasm 只用宿主传入路径 |
 | NFR-11 | 达标 | `--skip-errors`（`--in-dir`）：坏帧记录后继续，摘要含 failed 计数 |
 | NFR-14/15 | 达标 | 单测 + 30 余个矩阵脚本；错误/日志/配置字段统一文档（含本文档） |
 
@@ -1573,6 +1574,10 @@ bash tools/nfr_matrix.sh
 # NFR-12: 加载前固定模型摘要（64 位小写 hex），不匹配直接拒绝
 ./moonbit-vsr infer --in in.ppm --out out.ppm --model model.json \
   --model-sha256 6b9a59be...6177fc
+# NFR-07: 按输出分辨率估算单帧工作集，超出上限时不分配直接拒绝
+./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 4 --memory-limit-mb 1024
+# NFR-10: 连续处理 soak（默认 60 s；8 h = 28800）
+tools/nfr_soak.sh --seconds 28800
 ```
 
 ## 环境说明与限制

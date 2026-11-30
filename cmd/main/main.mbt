@@ -100,7 +100,10 @@ fn usage() -> String {
     #|                         ROI is super-resolved; the rest keeps its un-enhanced
     #|                         content (bilinear resample), boundary stays natural
     #|  --config <file>        load JSON (.json), YAML (.yaml/.yml) or legacy
-    #|                         key = value config; explicit CLI flags win
+    #|                         key = value config; explicit CLI flags win;
+    #|                         an optional "version = 1" anchor is accepted
+    #|  --memory-limit-mb <MB> NFR-07: reject runs whose estimated per-frame
+    #|                         working set exceeds MB (absent = no check)
     #|  --config-out <file>    save the effective pipeline config (format from
     #|                         the .json/.yaml/.yml/.cfg extension)
     #|  every run prints "config : ..." summarizing the effective settings
@@ -527,6 +530,36 @@ fn quality_preset(
 }
 
 ///|
+/// NFR-07: optional memory ceiling. Estimates the per-frame working set
+/// (input + output + causal history slots at 4 bytes/pixel) from the output
+/// resolution and rejects the run *before* allocating when the estimate
+/// exceeds `--memory-limit-mb`, instead of dying from an OOM later.
+fn enforce_memory_limit(
+  args : Array[String],
+  out_w : Int32,
+  out_h : Int32,
+  window : Int32,
+) -> Unit raise {
+  match flag_value(args, "--memory-limit-mb") {
+    Some(v) => {
+      let limit_mb = parse_int(v)
+      if limit_mb <= 0 {
+        raise Failure::Failure("--memory-limit-mb must be a positive integer (MB)")
+      }
+      let px = out_w.to_uint64() * out_h.to_uint64()
+      let slots = 2UL + window.to_uint64()
+      let est_mb = px * 4UL * slots / 1048576UL
+      if est_mb > limit_mb.to_uint64() {
+        raise Failure::Failure(
+          "estimated frame working set \{est_mb} MB exceeds --memory-limit-mb \{limit_mb} MB; reduce --scale, use --tile, or raise the limit",
+        )
+      }
+    }
+    None => ()
+  }
+}
+
+///|
 fn resolve_config(
   args : Array[String],
   default_temporal : Double,
@@ -551,6 +584,16 @@ fn resolve_config(
       for pair in load_config_pairs(path, data) {
         let (key, value) = pair
         match key {
+          // NFR-09: optional format version anchor; legacy files without it
+          // keep loading, unknown versions are rejected explicitly.
+          "version" => {
+            let v = parse_int(value)
+            if v != 1 {
+              raise Failure::Failure(
+                "unsupported config version: \{v} (supported: 1)",
+              )
+            }
+          }
           "quality" => quality = parse_quality_name(value)
           "model" => cfg_model = Some(parse_model_name(value))
           "engine" => engine = parse_engine_name(value)
@@ -982,6 +1025,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
   let matrix = @core.ColorMatrix::from_name(matrix_name)
   let range = @core.ColorRange::from_name(range_name)
   let cfg = resolve_config(args, 0.0)
+  enforce_memory_limit(args, width * cfg.scale, height * cfg.scale, cfg.window)
   let quiet = has_flag(args, "--quiet") || !info_enabled()
   let data = @fs.read_file(input)
   let total = @core.raw_frame_count(raw, data, width, height)
@@ -1396,6 +1440,7 @@ fn run_upscale(args : Array[String]) -> Unit raise {
   }
   let cfg = resolve_config(args, 0.0)
   let image = @core.parse_ppm(@fs.read_file(input))
+  enforce_memory_limit(args, image.width * cfg.scale, image.height * cfg.scale, cfg.window)
   if cfg.window != 1 {
     log_info(
       "temporal: single-frame input has no history, window \{cfg.window} falls back to 1",
@@ -1506,6 +1551,9 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     let first = @core.parse_ppm(@fs.read_file(input_dir + "/" + files[0]))
     expect_w = first.width * cfg.scale
     expect_h = first.height * cfg.scale
+  }
+  if total > 0 {
+    enforce_memory_limit(args, expect_w, expect_h, cfg.window)
   }
   let plan = resume_plan(output_dir, files, expect_w, expect_h)
   let mut planned_skip = 0
