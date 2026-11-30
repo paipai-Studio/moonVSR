@@ -289,6 +289,10 @@ pub fn FfmpegEncoder::start(
   height : Int32,
   quality : VideoQuality,
   audio~ : String = "",
+  // FR-06: extra ffmpeg arguments appended before the output filename.
+  // Used for HDR10 static metadata (-master-display / -max-cll / color tags)
+  // when the source carries HDR side data that should round-trip into the re-encode.
+  extra_args~ : String = "",
 ) -> FfmpegEncoder raise {
   if width < 1 || height < 1 {
     raise Failure::Failure("video dimensions must be positive")
@@ -316,7 +320,7 @@ pub fn FfmpegEncoder::start(
     ""
   }
   let cmd =
-    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{movflags} \{shell_quote(output)}"
+    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{extra_args}\{movflags} \{shell_quote(output)}"
   let cmd_bytes = @utf8.encode(cmd)
   let handle = vsr_ffmpeg_open(cmd_bytes, cmd_bytes.length())
   if handle == 0L {

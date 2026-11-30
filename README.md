@@ -230,7 +230,7 @@ tools/demo.sh 4
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ```
 
-CLI 原生路径（`run_upscale_video`）的内部流程与 bash 脚本等价：`ffprobe` 探测元信息（分辨率/fps/codec/HDR 标签）→ `ffmpeg -f rawvideo -pix_fmt rgb24 pipe:1` 解码管道 → MoonBit `VideoDecoder` 逐帧读取 → 复用 `Processor` 管线（三后端自动路由）→ `FfmpegEncoder` 流式喂帧编码。bash 脚本保留作为能力等价的替代路径，两者输出逐像素一致。
+CLI 原生路径（`run_upscale_video`）的内部流程与 bash 脚本等价：`ffprobe` 探测元信息（分辨率/fps/codec + **HDR 标签与静态 side data 扫描**：stream 级 color_transfer/primaries/color_matrix + 前 5 帧的 Mastering display / Content light level / Dolby Vision 标记）→ `ffmpeg -f rawvideo -pix_fmt rgba pipe:1` 解码管道 → MoonBit `VideoDecoder` 逐帧读取 → 复用 `Processor` 管线（三后端自动路由）→ `FfmpegEncoder` 流式喂帧编码，HDR 源经 x265 时透传 `-master-display` / `-max-cll` / 颜色标签。bash 脚本保留作为能力等价的替代路径，两者输出逐像素一致。
 
 ## 实测数据
 
@@ -471,34 +471,36 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 --end 0.5
 
 ### HDR10 / HLG 元数据识别与保留（FR-06）
 
-CLI 原生路径（`run_upscale_video`）通过 `probe_video()` → ffprobe JSON 解析视频流的 `color_transfer`、`color_primaries`、`color_space`、`codec_tag_string`：
+CLI 原生路径（`run_upscale_video`）通过 `probe_video()` 驱动的 ffprobe JSON 解析：
+
+1. **流级色彩标签**（`color_transfer`/`color_primaries`/`color_space`/`codec_tag_string`）——快速路径，覆盖 Matroska/WebM/MP4 主容器；
+2. **帧级 side data**（`Mastering display metadata`、`Content light level`）——ffprobe 命令额外带 `-show_frames -select_streams v -read_intervals %+#5`，对首个视频流的前 5 帧逐个扫 `side_data_list` 数组，覆盖某些 MOV/MP4 把 HDR 静态元数据只写到 NALU 上的变体。
 
 | 检测逻辑 | 识别结果 |
 | --- | --- |
 | `color_transfer = smpte2084` | HDR10（PQ） |
 | `color_transfer = arib-std-b67` | HLG |
 | `codec_tag_string ∈ {dvh1, dvhe, dva1, dvav}` | Dolby Vision（额外 WARNING） |
-| 两者均不满足 | SDR |
+| `side_data_list.side_data_type = Mastering display metadata` | has_mastering_display=true（10 个数值字段，逐值读入 VideoInfo） |
+| `side_data_list.side_data_type = Content light level metadata` | has_content_light_level=true（max_content / max_average） |
+| 以上均不满足 | SDR |
 
-两种路径（CLI 原生 + bash 脚本）均在管线开始时显式提示，不静默降级：
+两种路径（CLI 原生 + bash 脚本）均在管线开始时显式提示，不静默降级。CLI 原生路径当前走 MoonBit encoder（内部 8bit pixel buffer），通过 `build_hdr_encode_args()` 把扫描到的 HDR metadata 拼入 ffmpeg 编码参数——x264 只支持颜色标签子集（transfer/primaries/colorspace），x265 额外支持 `-master-display` 和 `-max-cll`。bash 脚本路径才真做 10bit 重编码（`-pix_fmt yuv420p10le`），用于 HDR 源的完整像素精度保留。
 
 ```
-[hdr] input: HDR10 (transfer=smpte2084 primaries=bt2020 mastering-display=yes light-level=yes)
-[hdr] preserve: re-encode with libx265 10-bit; color tags + mastering display + light level carried over
-[hdr] note: internal upscale is 8-bit; 10-bit source round-trips 10->8->10 bit (curve & tags preserved, pixel precision limited)
-[hdr] WARNING: Dolby Vision detected (tag=dvh1) — DV RPU 动态元数据无法在重编码中保留，仅保留基础层与色彩标签
+[hdr] input is HDR10 (transfer=smpte2084, primaries=bt2020nc, mastering-display=yes, content-light=yes); internal upscale is 8-bit, HDR metadata passes through on h265 encode
+[hdr] hint: HDR static metadata round-trip requires --codec h265; x264 only keeps color tags (transfer/primaries/colorspace)
+[hdr] WARNING: Dolby Vision detected (tag=dvh1) — DV RPU 动态元数据无法在重编码中保留，仅保留基础层与色彩标签；re-encode with x265 if HDR10 fallback is acceptable
 ```
 
-| 输入 | 提示 | 处理 |
-| --- | --- | --- |
-| HDR10（smpte2084 + mastering display / CLL） | `[hdr] input: HDR10 ...` | libx265 10-bit 重编码，色彩标签 + mastering display + CLL 逐值写回 |
-| HLG（arib-std-b67） | `[hdr] input: HLG ...` | libx265 10-bit 重编码，trc/primaries/colorspace + CLL 保留 |
-| Dolby Vision（dvh1/dvhe tag 或 DOVI side data） | `[hdr] WARNING` | 基础层 + 色彩标签保留，DV RPU 动态元数据明示不保留 |
-| HDR10+（side data） | `[hdr] WARNING` | 静态 HDR10 元数据保留，动态曲线明示不保留 |
-| SDR | `[hdr] input: SDR ...` | 原 libx264 8-bit 路径，行为不变 |
-| HDR 输入但 libx265 不可用 | `[hdr] ERROR ... refusing silent downgrade` | 明确报错退出（exit 2），不静默降级为 SDR |
+| 输入 | 提示 | CLI 原生路径处理 | bash 脚本路径处理 |
+| --- | --- | --- | --- |
+| HDR10（smpte2084 + mastering display / CLL） | `[hdr] input is HDR10 ...` | 8bit 超分 + h265 encoder 写入 `-master-display / -max-cll / color tags`；x264 仅保留 color tags | 完整 10bit 重编码，metadata + 像素精度均保留 |
+| HLG（arib-std-b67） | `[hdr] input is HLG ...` | color tags 透传；x265 若有 CLL 也写 `-max-cll` | 完整 10bit 重编码 |
+| Dolby Vision（dvh1/dvhe tag） | `[hdr] WARNING ... DV RPU ...` | 基础层 + color tags 保留，RPU 动态元数据明示不保留 | 同左 |
+| SDR | 无 HDR 日志 | 正常 8bit 路径，行为不变 | 同左 |
 
-元数据读取与写回：色彩标签（stream `color_transfer/color_primaries/color_space`）与首帧 side data（`Mastering display metadata`、`Content light level`，扫描前 5 帧）从源读出，经 x265 `master-display` / `max-cll` 参数写入输出 SEI；`verify_video.sh` 对 HDR 源增加第 9 项校验（色彩标签 + 侧数据逐值一致 + 输出 10bit，SDR 源保持 8 项结构不变）。
+`tools/hdr_matrix.sh` 驱动验收：`verify_hdr.py` 逐值比对源/输出的 mastering display 10 参数和 content light 2 参数，`verify_video.sh` 对 HDR 源额外跑 side_data flat 校验（第 9 项，SDR 源保持 8 项结构不变）。
 
 限制：超分帧缓冲固定 8bit，10bit 源按 10→8→10bit 往返（曲线与元数据保留，像素精度有限），管线明示该点。
 

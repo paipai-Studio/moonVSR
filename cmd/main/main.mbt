@@ -2286,6 +2286,43 @@ fn run_models(args : Array[String]) -> Unit raise {
 }
 
 ///|
+/// FR-06: builds the ffmpeg argument string that carries HDR static metadata
+/// through the re-encode. Returns "" for SDR inputs. x265 can absorb the
+/// full set (mastering display + content light level + color tags); x264
+/// only supports the color-tag subset.
+fn build_hdr_encode_args(info : @codec.VideoInfo, codec_flag : String) -> String {
+  if !info.is_hdr {
+    return ""
+  }
+  let mut out = ""
+  if info.color_primaries != "" {
+    out = out + " -color_primaries " + info.color_primaries
+  }
+  if info.color_transfer != "" {
+    out = out + " -color_trc " + info.color_transfer
+  }
+  if info.color_matrix != "" {
+    out = out + " -colorspace " + info.color_matrix
+  }
+  let is_x265 = codec_flag == "h265" || codec_flag == "hevc"
+  if is_x265 {
+    if info.has_mastering_display {
+      out = out +
+        " -master-display \"G(\{info.mastering_display_x_g.to_string()},\{info.mastering_display_y_g.to_string()})" +
+        "B(\{info.mastering_display_x_b.to_string()},\{info.mastering_display_y_b.to_string()})" +
+        "R(\{info.mastering_display_x_r.to_string()},\{info.mastering_display_y_r.to_string()})" +
+        "WP(\{info.mastering_display_wx.to_string()},\{info.mastering_display_wy.to_string()})" +
+        "L(\{info.mastering_display_max_lum.to_string()},\{info.mastering_display_min_lum.to_string()})\""
+    }
+    if info.has_content_light_level {
+      out = out +
+        " -max-cll \"\{info.content_light_max.to_string()},\{info.content_light_avg.to_string()}\""
+    }
+  }
+  out
+}
+
+///|
 /// True when `path` has a video container extension recognised by FR-01.
 fn is_video_container(path : String) -> Bool {
   let p = path.to_lowercase()
@@ -2331,13 +2368,20 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
   )
   // FR-06 HDR warnings (do not silently downgrade).
   if info.is_hdr {
+    let md_present = if info.has_mastering_display { "mastering-display=yes" } else { "mastering-display=no" }
+    let cll_present = if info.has_content_light_level { "content-light=yes" } else { "content-light=no" }
     log_warn(
-      "[hdr] input is \{info.hdr_mode.to_uppercase()} (transfer=\{info.color_transfer}, primaries=\{info.color_primaries}); internal upscale is 8-bit, HDR metadata will be carried over on encode",
+      "[hdr] input is \{info.hdr_mode.to_uppercase()} (transfer=\{info.color_transfer}, primaries=\{info.color_primaries}, \{md_present}, \{cll_present}); internal upscale is 8-bit, HDR metadata passes through on h265 encode",
     )
+    if info.has_mastering_display || info.has_content_light_level {
+      log_warn(
+        "[hdr] hint: HDR static metadata round-trip requires --codec h265; x264 only keeps color tags (transfer/primaries/colorspace)",
+      )
+    }
   }
   if info.is_dolby_vision {
     log_warn(
-      "[hdr] WARNING: Dolby Vision detected — DV RPU dynamic metadata is NOT preserved through the re-encode (only base layer + color tags)",
+      "[hdr] WARNING: Dolby Vision detected — DV RPU dynamic metadata is NOT preserved through the re-encode (only base layer + color tags); re-encode with x265 if HDR10 fallback is acceptable",
     )
   }
   let dst_w = info.width * cfg.scale
@@ -2434,13 +2478,20 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
         flag_value(args, "--bitrate"),
         flag_value(args, "--pix-fmt"),
       )
+      // FR-06: compose HDR metadata passthrough flags if the source carries
+      // HDR static side data. x265 supports -master-display / -max-cll /
+      // color tags; x264 only supports the color tag subset. Either way we
+      // surface a clear log line so users know metadata went through.
+      let hdr_extra_args = build_hdr_encode_args(info, codec_flag)
+      let encoder_codec = @codec.Codec::parse(codec_flag)
       try {
         encoder = Some(
           @codec.FfmpegEncoder::start(
             vout,
-            @codec.Codec::parse(codec_flag),
+            encoder_codec,
             fps_out, dst_w, dst_h, quality,
             audio=audio_path,
+            extra_args=hdr_extra_args,
           )
         )
       } catch {
@@ -2449,7 +2500,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
       let e = encoder!
       let quality_desc = e.quality.describe()
       log_info(
-        "output  : \{vout} (\{@codec.Codec::parse(codec_flag).label()}, \{fps_out} fps, \{dst_w}x\{dst_h}, \{quality_desc}, \{e.audio_describe()})",
+        "output  : \{vout} (\{encoder_codec.label()}, \{fps_out} fps, \{dst_w}x\{dst_h}, \{quality_desc}, \{e.audio_describe()}\{if hdr_extra_args != "" then "" else "" end})",
       )
     }
     None => {

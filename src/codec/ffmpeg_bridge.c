@@ -115,17 +115,20 @@ int vsr_probe_json(const char *path, int path_len, unsigned char *out, int cap) 
         bridge_set_error("invalid probe argument");
         return -1;
     }
-    // Build the ffprobe command. We collect: streams, format.
-    char *cmd = (char *)malloc((size_t)path_len + 256);
+    // Build the ffprobe command. We collect streams, format, and the first
+    // 5 frames' side data so the caller can detect HDR mastering display /
+    // content light level metadata even when it only lives on frame NALUs
+    // (some MOV / MP4 variants).
+    char *cmd = (char *)malloc((size_t)path_len + 512);
     if (cmd == NULL) {
         bridge_set_error("out of memory");
         return -1;
     }
-    // Note: single-quote the path to survive spaces/special chars.
-    int n = snprintf(cmd, (size_t)path_len + 256,
-        "ffprobe -v error -print_format json -show_format -show_streams '%.*s' 2>/dev/null",
+    int n = snprintf(cmd, (size_t)path_len + 512,
+        "ffprobe -v error -print_format json -show_format -show_streams "
+        "-show_frames -select_streams v -read_intervals %%+#5 '%.*s' 2>/dev/null",
         path_len, path);
-    if (n < 0 || n >= (int)(path_len + 256)) {
+    if (n < 0 || n >= (int)(path_len + 512)) {
         bridge_set_error("probe command too long");
         free(cmd);
         return -1;

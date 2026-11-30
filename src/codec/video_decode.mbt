@@ -69,7 +69,8 @@ pub fn video_probe_available() -> Bool {
 }
 
 ///|
-/// Probed video metadata (FR-01/FR-06). Filled from the ffprobe JSON.
+/// Probed video metadata (FR-01/FR-06). Filled from the ffprobe JSON
+/// (streams + first 5 frames' side data).
 pub struct VideoInfo {
   width : Int32
   height : Int32
@@ -79,15 +80,71 @@ pub struct VideoInfo {
   codec_name : String
   container : String
   audio_tracks : Int32
-  // FR-06: HDR side data hints
+  // FR-06: HDR detection (top-level, fast)
   is_hdr : Bool
   hdr_mode : String      // "sdr" | "hdr10" | "hlg" | "unknown"
   color_transfer : String
   color_primaries : String
   color_matrix : String
+  // FR-06: HDR static metadata for x265 10-bit re-encode
   has_mastering_display : Bool
+  mastering_display_x_g : Double
+  mastering_display_y_g : Double
+  mastering_display_x_b : Double
+  mastering_display_y_b : Double
+  mastering_display_x_r : Double
+  mastering_display_y_r : Double
+  mastering_display_wx : Double
+  mastering_display_wy : Double
+  mastering_display_max_lum : Double
+  mastering_display_min_lum : Double
   has_content_light_level : Bool
+  content_light_max : Int32
+  content_light_avg : Int32
   is_dolby_vision : Bool
+}
+
+///|
+/// Collects side_data_list items from an ffprobe JSON object. Recognises the
+/// two HDR static metadata types and fills the struct's fields.
+fn scan_hdr_side_data(
+  obj : Map[String, Json],
+  v : VideoInfo,
+) -> VideoInfo {
+  let out = v.ref_copy()
+  match obj.get("side_data_list") {
+    Some(Array(list)) => {
+      for sd in list {
+        match sd {
+          Object(sd_obj) => {
+            let t = safe_string(sd_obj.get("side_data_type"))
+            if t == "Mastering display metadata" {
+              out.has_mastering_display = true
+              out.mastering_display_x_g = safe_double(sd_obj.get("green_x"))
+              out.mastering_display_y_g = safe_double(sd_obj.get("green_y"))
+              out.mastering_display_x_b = safe_double(sd_obj.get("blue_x"))
+              out.mastering_display_y_b = safe_double(sd_obj.get("blue_y"))
+              out.mastering_display_x_r = safe_double(sd_obj.get("red_x"))
+              out.mastering_display_y_r = safe_double(sd_obj.get("red_y"))
+              out.mastering_display_wx = safe_double(sd_obj.get("white_point_x"))
+              out.mastering_display_wy = safe_double(sd_obj.get("white_point_y"))
+              out.mastering_display_max_lum = safe_double(sd_obj.get("max_luminance"))
+              out.mastering_display_min_lum = safe_double(sd_obj.get("min_luminance"))
+            } else if t == "Content light level metadata" {
+              out.has_content_light_level = true
+              out.content_light_max = safe_double(sd_obj.get("max_content")).to_int()
+              out.content_light_avg = safe_double(sd_obj.get("max_average")).to_int()
+            } else {
+              ()
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
 }
 
 ///|
@@ -222,7 +279,7 @@ pub fn probe_video(path : String) -> VideoInfo raise {
   let prim = safe_string(stream.get("color_primaries"))
   let cspace = safe_string(stream.get("color_space"))
   let vtag = safe_string(stream.get("codec_tag_string"))
-  // HDR detection
+  // HDR detection (top-level, fast)
   let hdr_mode = if trc == "smpte2084" {
     "hdr10"
   } else if trc == "arib-std-b67" {
@@ -231,15 +288,42 @@ pub fn probe_video(path : String) -> VideoInfo raise {
     "sdr"
   }
   let is_dv = vtag == "dvh1" || vtag == "dvhe" || vtag == "dva1" || vtag == "dvav"
-  {
+  // FR-06: build base struct, then layer HDR side data.
+  let mut info : VideoInfo = {
     width, height, fps: fps_final,
     duration: dur_final, total_frames: nb_frames,
     codec_name, container, audio_tracks: audio_count,
     is_hdr: hdr_mode == "hdr10" || hdr_mode == "hlg",
     hdr_mode, color_transfer: trc, color_primaries: prim, color_matrix: cspace,
-    has_mastering_display: false, has_content_light_level: false,
+    has_mastering_display: false, mastering_display_x_g: 0.0, mastering_display_y_g: 0.0,
+    mastering_display_x_b: 0.0, mastering_display_y_b: 0.0,
+    mastering_display_x_r: 0.0, mastering_display_y_r: 0.0,
+    mastering_display_wx: 0.3127, mastering_display_wy: 0.3290,
+    mastering_display_max_lum: 0.0, mastering_display_min_lum: 0.0,
+    has_content_light_level: false, content_light_max: 0, content_light_avg: 0,
     is_dolby_vision: is_dv,
   }
+  // Stream-level side data (Matroska/WebM/MP4 carry HDR static metadata here).
+  info = scan_hdr_side_data(stream, info)
+  // Frame-level side data (some MOV/MP4 variants only put metadata on NALUs;
+  // probe was asked for the first 5 frames).
+  match obj.get("frames") {
+    Some(Array(frames)) => {
+      let mut scanned = 0
+      for frame_entry in frames {
+        if scanned >= 5 { break }
+        match frame_entry {
+          Object(fo) => {
+            info = scan_hdr_side_data(fo, info)
+            scanned = scanned + 1
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  info
 }
 
 ///|
