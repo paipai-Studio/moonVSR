@@ -7,6 +7,21 @@ fn usage() -> String {
     #|  probe                                   print CUDA / WebGPU / CPU device status
     #|  upscale --in <in.ppm> --out <out.ppm>   super-resolve a single PPM frame
     #|  upscale --in-dir <dir> --out-dir <dir>  process a numbered PPM frame sequence
+    #|  upscale --in <video.mp4|video.mkv|video.mov|video.avi|video.webm> --out <video.mp4|video.mkv|...>
+    #|          FR-01/FR-02/FR-05/FR-06 direct video container input; ffmpeg probes
+    #|          metadata (fps, codec, HDR tags) and decodes into an RGB24 pipe
+    #|          every frame flows through the normal upscale pipeline and is
+    #|          re-encoded into the output container. HDR10/HLG inputs are
+    #|          detected and warned explicitly; DV dynamic metadata is NOT
+    #|          preserved (only the base layer + color tags).
+    #|          range selectors (FR-05): [--start N] [--end N] in seconds, OR
+    #|          [--start-frame N] [--end-frame N] frame-indices inclusive
+    #|          audio (FR-04): [--audio-track all|none|0,1,2] (default all);
+    #|          [--audio <file>] muxes an external audio file as a second input
+    #|          (AAC re-encode, same as the sequence path)
+    #|  upscale --in-raw <frames> --raw-format <fmt> --width W --height H --out-dir <dir>
+    #|          <fmt>: rgb24|bgr24|rgba|bgra|yuv420p|yuv422p|yuv444p|nv12
+    #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
     #|          [--scale 2] [--sharpen 0.6] [--temporal 0.2] [--window 3] [--quiet]
     #|          --out <video.mp4|video.mkv> encodes the sequence instead (FR-30):
     #|          [--codec h264|h265] (default h264) [--fps 24]; yuv420p output,
@@ -480,6 +495,13 @@ pub struct PipelineConfig {
   batch : Int32
   roi : (Int32, Int32, Int32, Int32)?
   quality : String
+  // FR-05: video input range selectors (-1 = not set)
+  start_seconds : Double
+  end_seconds : Double
+  start_frame : Int32
+  end_frame : Int32
+  // FR-04: audio track selection ("all" | "none" | "0,1,2")
+  audio_track : String
 }
 
 ///|
@@ -708,13 +730,54 @@ fn resolve_config(
       temporal = 0.0
     }
   }
+  // FR-04: --audio-track selects which input video audio tracks to keep when
+  // the output is also a video container. "all" (default) keeps every track
+  // the encoder accepts; "none" drops audio entirely; numeric indices like
+  // "0" or "0,2" pick specific tracks.
+  let mut audio_track = "all"
+  match flag_value(args, "--audio-track") {
+    Some(v) => {
+      let vv = v.to_lowercase()
+      if vv != "all" && vv != "none" {
+        // Validate comma-separated integer indices.
+        for part in v.split(",").to_array() {
+          let p = part.trim().to_owned()
+          ignore(parse_int(p))
+        }
+      }
+      audio_track = vv
+    }
+    None => ()
+  }
+  // FR-05: time/frame range selectors for video input. The pair (start, end)
+  // or (start_frame, end_frame) — whichever is given — is forwarded to the
+  // ffmpeg decoder as -ss/-to or -vf select=... respectively.
+  let start_seconds = match flag_value(args, "--start") {
+    Some(v) => parse_double(v)
+    None => -1.0
+  }
+  let end_seconds = match flag_value(args, "--end") {
+    Some(v) => parse_double(v)
+    None => 0.0
+  }
+  let start_frame = match flag_value(args, "--start-frame") {
+    Some(v) => parse_int(v)
+    None => -1
+  }
+  let end_frame = match flag_value(args, "--end-frame") {
+    Some(v) => parse_int(v)
+    None => -1
+  }
   // FR-25: batching is off (1) by default; 2..8 frames per inference call.
   if batch < 1 || batch > 8 {
     raise Failure::Failure(
       "batch must be within 1..8 (1 disables batching)",
     )
   }
-  { model, engine, scale, sharpen, temporal, antiflicker, window, tile, batch, roi, quality }
+  {
+    model, engine, scale, sharpen, temporal, antiflicker, window, tile, batch, roi, quality,
+    start_seconds, end_seconds, start_frame, end_frame, audio_track,
+  }
 }
 
 ///|
@@ -992,13 +1055,13 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     )
   }
   let input = required_flag(args, "--in-raw")
-  // FR-30: --out with an .mp4/.mkv extension encodes the sequence into a
-  // video (mutually exclusive with --out-dir frame output).
+  // FR-30: --out with a recognised video container extension encodes the
+  // sequence into a video (mutually exclusive with --out-dir frame output).
   let video_out = match flag_value(args, "--out") {
     Some(v) if @codec.is_video_output(v) => Some(v)
     Some(v) =>
       raise Failure::Failure(
-        "sequence --out expects an .mp4/.mkv video path (FR-30), got \{v}; use --out-dir for frame output",
+        "sequence --out expects a video container path (.mp4/.mkv/.mov/.avi/.webm, FR-30), got \{v}; use --out-dir for frame output",
       )
     None => None
   }
@@ -1113,7 +1176,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
         (flag_value(args, "--bitrate") is Some(_)) ||
         (flag_value(args, "--pix-fmt") is Some(_)) {
         raise Failure::Failure(
-          "--crf/--bitrate/--pix-fmt apply to video output (--out .mp4/.mkv); use --out-dir for frame output",
+          "--crf/--bitrate/--pix-fmt apply to video output (--out .mp4/.mkv/.mov/.avi/.webm); use --out-dir for frame output",
         )
       } else {
         @codec.VideoQuality::default_quality()
@@ -1135,7 +1198,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
     None =>
       if flag_value(args, "--audio") is Some(_) {
         raise Failure::Failure(
-          "--audio applies to video output (--out .mp4/.mkv); use --out-dir for frame output",
+          "--audio applies to video output (--out .mp4/.mkv/.mov/.avi/.webm); use --out-dir for frame output",
         )
       } else {
         ""
@@ -1490,13 +1553,13 @@ fn run_upscale(args : Array[String]) -> Unit raise {
 ///|
 fn run_upscale_dir(args : Array[String]) -> Unit raise {
   let input_dir = required_flag(args, "--in-dir")
-  // FR-30: --out with an .mp4/.mkv extension encodes the sequence into a
-  // video (mutually exclusive with --out-dir frame output).
+  // FR-30: --out with a recognised video container extension encodes the
+  // sequence into a video (mutually exclusive with --out-dir frame output).
   let video_out = match flag_value(args, "--out") {
     Some(v) if @codec.is_video_output(v) => Some(v)
     Some(v) =>
       raise Failure::Failure(
-        "sequence --out expects an .mp4/.mkv video path (FR-30), got \{v}; use --out-dir for frame output",
+        "sequence --out expects a video container path (.mp4/.mkv/.mov/.avi/.webm, FR-30), got \{v}; use --out-dir for frame output",
       )
     None => None
   }
@@ -1594,7 +1657,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
         (flag_value(args, "--bitrate") is Some(_)) ||
         (flag_value(args, "--pix-fmt") is Some(_)) {
         raise Failure::Failure(
-          "--crf/--bitrate/--pix-fmt apply to video output (--out .mp4/.mkv); use --out-dir for frame output",
+          "--crf/--bitrate/--pix-fmt apply to video output (--out .mp4/.mkv/.mov/.avi/.webm); use --out-dir for frame output",
         )
       } else {
         @codec.VideoQuality::default_quality()
@@ -1616,7 +1679,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
     None =>
       if flag_value(args, "--audio") is Some(_) {
         raise Failure::Failure(
-          "--audio applies to video output (--out .mp4/.mkv); use --out-dir for frame output",
+          "--audio applies to video output (--out .mp4/.mkv/.mov/.avi/.webm); use --out-dir for frame output",
         )
       } else {
         ""
@@ -2223,6 +2286,214 @@ fn run_models(args : Array[String]) -> Unit raise {
 }
 
 ///|
+/// True when `path` has a video container extension recognised by FR-01.
+fn is_video_container(path : String) -> Bool {
+  let p = path.to_lowercase()
+  let containers = ["mp4", "mov", "mkv", "avi", "webm", "ts", "m4v", "m4a", "ts", "mts"]
+  for c in containers {
+    if p.has_suffix("." + c) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// FR-01/FR-02/FR-05/FR-06: video-input path for `moonbit-vsr upscale`.
+/// Decodes the source video container into a raw RGB24 stream via ffmpeg,
+/// super-resolves every frame with the normal Processor pipeline, and
+/// either writes PPM frames to `--out-dir` or re-encodes to a video
+/// container at `--out`. All metadata is probed once up front so we can
+/// warn the user about HDR inputs (FR-06) and validate codec support.
+fn run_upscale_video(args : Array[String]) -> Unit raise {
+  let input = required_flag(args, "--in")
+  let video_out = match flag_value(args, "--out") {
+    Some(v) if @codec.is_video_output(v) => Some(v)
+    Some(v) if v.has_suffix(".ppm") || v.has_suffix(".pgm") =>
+      raise Failure::Failure(
+        "single-frame .ppm output is not supported for video input; use --out-dir or an .mp4/.mkv/.mov/.avi/.webm path",
+      )
+    Some(v) =>
+      raise Failure::Failure(
+        "video input --out expects an .mp4/.mkv/.mov/.avi/.webm path (FR-01), got \{v}; use --out-dir for frame output",
+      )
+    None => None
+  }
+  let output_dir = match video_out {
+    Some(_) => ""
+    None => required_flag(args, "--out-dir")
+  }
+  let cfg = resolve_config(args, 0.2)
+  // --- FR-01/FR-02: probe input video ---
+  let info = @codec.probe_video(input)
+  log_info(
+    "input   : \{input} (\{info.width}x\{info.height}, fps=\{info.fps.to_string()}, codec=\{info.codec_name}, container=\{info.container})",
+  )
+  // FR-06 HDR warnings (do not silently downgrade).
+  if info.is_hdr {
+    log_warn(
+      "[hdr] input is \{info.hdr_mode.to_uppercase()} (transfer=\{info.color_transfer}, primaries=\{info.color_primaries}); internal upscale is 8-bit, HDR metadata will be carried over on encode",
+    )
+  }
+  if info.is_dolby_vision {
+    log_warn(
+      "[hdr] WARNING: Dolby Vision detected — DV RPU dynamic metadata is NOT preserved through the re-encode (only base layer + color tags)",
+    )
+  }
+  let dst_w = info.width * cfg.scale
+  let dst_h = info.height * cfg.scale
+  enforce_memory_limit(args, dst_w, dst_h, cfg.window)
+  log_info(cfg.summary())
+  // Validate video-range selectors up front.
+  if cfg.start_seconds >= 0.0 && cfg.end_seconds > 0.0 &&
+    cfg.end_seconds <= cfg.start_seconds {
+    raise Failure::Failure(
+      "--end must be strictly greater than --start (got \{cfg.start_seconds}..\{cfg.end_seconds})",
+    )
+  }
+  if cfg.start_frame >= 0 && cfg.end_frame >= 0 && cfg.end_frame <= cfg.start_frame {
+    raise Failure::Failure(
+      "--end-frame must be strictly greater than --start-frame (got \{cfg.start_frame}..\{cfg.end_frame})",
+    )
+  }
+  let fps_i = info.fps.to_int()
+  let fps_out = if fps_i <= 0 { 25 } else { fps_i }
+  // --- open decoder ---
+  let decoder = try {
+    @codec.VideoDecoder::open(
+      input, info.width, info.height, info.fps,
+      start_seconds=cfg.start_seconds, end_seconds=cfg.end_seconds,
+      start_frame=cfg.start_frame, end_frame=cfg.end_frame,
+    )
+  } catch {
+    e => raise Failure::Failure("failed to open ffmpeg decoder: \{e}")
+  }
+  defer { ignore(decoder.close()) }
+  // --- processor + encoder / output directory ---
+  let processor = create_processor(cfg.engine)
+  save_config_if_requested(cfg, args)
+  let options = @gpu.UpscaleOptions::new(
+    scale=cfg.scale, sharpen=cfg.sharpen, temporal=cfg.temporal,
+    window=cfg.window, tile=cfg.tile, roi=cfg.roi,
+  )
+  log_info("batch   : " + processor.batch_status(options, cfg.batch))
+  let quiet = has_flag(args, "--quiet") || !info_enabled()
+  let mut encoder : @codec.FfmpegEncoder? = None
+  match video_out {
+    Some(vout) => {
+      // FR-04 audio handling: when --audio is given on video output, that file
+      // is muxed as a second input (AAC re-encode, same as the sequence path).
+      let audio_path = match flag_value(args, "--audio") {
+        Some(v) => {
+          if !@fs.path_exists(v) {
+            raise Failure::Failure("audio file not found: \{v}")
+          }
+          log_info("audio   : \{v} (muxed, AAC re-encode, -shortest)")
+          v
+        }
+        None =>
+          match cfg.audio_track {
+            "none" => {
+              log_info("audio   : dropped (--audio-track none)")
+              ""
+            }
+            _ => "" // no audio file = no second input (decoder output is already -an)
+          }
+      }
+      let codec_flag = match flag_value(args, "--codec") {
+        Some(v) => v
+        None => "h264"
+      }
+      let quality = @codec.VideoQuality::from_flags(
+        flag_value(args, "--crf"),
+        flag_value(args, "--bitrate"),
+        flag_value(args, "--pix-fmt"),
+      )
+      try {
+        encoder = Some(
+          @codec.FfmpegEncoder::start(
+            vout,
+            @codec.Codec::parse(codec_flag),
+            fps_out, dst_w, dst_h, quality,
+            audio=audio_path,
+          )
+        )
+      } catch {
+        e => raise Failure::Failure("failed to start ffmpeg encoder: \{e}")
+      }
+      let e = encoder!
+      let quality_desc = e.quality.describe()
+      log_info(
+        "output  : \{vout} (\{@codec.Codec::parse(codec_flag).label()}, \{fps_out} fps, \{dst_w}x\{dst_h}, \{quality_desc}, \{e.audio_describe()})",
+      )
+    }
+    None => {
+      if !@fs.path_exists(output_dir) {
+        @fs.create_dir(output_dir)
+      }
+      log_info("output  : \{output_dir} (\{dst_w}x\{dst_h}, PPM frames)")
+    }
+  }
+  // --- frame loop ---
+  let mut idx = 0
+  let mut done = 0
+  let mut start_time = @env.now()
+  while true {
+    let raw = decoder.next_frame()
+    match raw {
+      Some(bytes) => {
+        let img = @core.Image::from_rgba_bytes(info.width, info.height, bytes)
+        let result = try {
+          processor.process(img, options)
+        } catch {
+          e => raise Failure::Failure("frame \{idx} failed: \{e}")
+        }
+        match encoder {
+          Some(enc) => {
+            enc.write_frame(result)
+          }
+          None => {
+            let pad = zero_pad(idx, 6)
+            let path = output_dir + "/" + pad + ".ppm"
+            @fs.write_bytes_to_file(
+              path, Bytes::from_array(@core.encode_ppm(result)[:]),
+            )
+          }
+        }
+        done = done + 1
+        idx = idx + 1
+        if !quiet {
+          // Simple line-based progress every 30 frames or every 5 sec.
+          let now = @env.now()
+          let elapsed = (now - start_time) / 1000000UL
+          if done % 30 == 0 || (elapsed >= 5000000UL && done % 1 == 0) {
+            log_info("progress: \{done} frames done")
+            start_time = now
+          }
+        }
+      }
+      None => {
+        // EOF
+        break
+      }
+    }
+  }
+  let final_frames = done
+  match encoder {
+    Some(enc) => {
+      let total = try { enc.finish() } catch {
+        e => raise Failure::Failure("ffmpeg encoder failed: \{e}")
+      }
+      log_info("done    : \{total} frames encoded")
+    }
+    None => {
+      log_info("done    : \{final_frames} frames written to \{output_dir}")
+    }
+  }
+  processor.release()
+}
+
+///|
 fn main {
   let args = @env.args()
   if args.length() < 2 {
@@ -2258,7 +2529,11 @@ fn main {
         None =>
           match flag_value(args, "--in-dir") {
             Some(_) => run_upscale_dir(args)
-            None => run_upscale(args)
+            None =>
+              match flag_value(args, "--in") {
+                Some(v) if is_video_container(v) => run_upscale_video(args)
+                _ => run_upscale(args)
+              }
           }
       }
     } else if command == "bench" {

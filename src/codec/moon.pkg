@@ -6,9 +6,10 @@ import {
 }
 
 options(
-  "native-stub": [ "ffmpeg_encoder.c", "vmaf_bridge.c" ],
+  "native-stub": [ "ffmpeg_encoder.c", "vmaf_bridge.c", "ffmpeg_bridge.c" ],
   targets: {
     "encoder.mbt": [ "native" ],
     "vmaf.mbt": [ "native" ],
+    "video_decode.mbt": [ "native" ],
   },
 )

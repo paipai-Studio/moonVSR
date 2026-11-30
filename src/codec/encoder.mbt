@@ -97,9 +97,27 @@ fn Codec::ffmpeg_encoder(self : Codec) -> String {
 }
 
 ///|
-/// True when the output path selects a muxable video container (.mp4/.mkv).
+/// True when the output path selects a muxable video container
+/// (.mp4/.mkv/.mov/.avi/.webm). WebM inherits MKV's matroska container
+/// flags (no mp4 faststart).
 pub fn is_video_output(path : String) -> Bool {
-  path.has_suffix(".mp4") || path.has_suffix(".mkv")
+  let p = path.to_lowercase()
+  p.has_suffix(".mp4") || p.has_suffix(".mkv") || p.has_suffix(".mov") ||
+    p.has_suffix(".avi") || p.has_suffix(".webm")
+}
+
+///|
+/// Container-specific output flags. MP4 gets +faststart so players can
+/// begin playback before the file is fully downloaded; WebM is the same
+/// Matroska container as MKV and does not need the MP4 flag; AVI/MOV
+/// require no extra flags.
+fn container_flags(output : String) -> String {
+  let p = output.to_lowercase()
+  if p.has_suffix(".mp4") {
+    " -movflags +faststart"
+  } else {
+    ""
+  }
 }
 
 ///|
@@ -283,11 +301,7 @@ pub fn FfmpegEncoder::start(
       "ffmpeg was not found on PATH; it is required for MP4/MKV output (FR-30)",
     )
   }
-  let movflags = if output.has_suffix(".mp4") {
-    " -movflags +faststart"
-  } else {
-    ""
-  }
+  let movflags = container_flags(output)
   let rate_flags = match quality.rate {
     Default => ""
     Crf(n) => " -crf \{n}"
