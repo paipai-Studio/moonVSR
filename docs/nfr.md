@@ -33,7 +33,7 @@ bash tools/nfr_matrix.sh          # 性能/资源/稳定性/安全/兼容性用�
 | NFR-05 | 连续帧无可见闪烁，提供主观样例 | anti-flicker on/off 帧间 MAD 41.76 → 32.31；`tools/stability_demo.sh` 生成对比 mp4 | 达标（定性） |
 | NFR-06 | 1080p 输出内存 ≤1.5 GB；tile ≤512 MB | CPU RSS 33–39 MB；CUDA `--tile 512` 显存 84 MiB | 达标 |
 | NFR-07 | 并发/批处理可设置，具备内存超限保护与优雅降级 | `--batch`、`--tile`、API `--max-jobs`、CUDA→WebGPU→CPU 回退；`--memory-limit-mb` 在分配前拒绝超限任务 | 达标 |
-| NFR-08 | macOS/Linux/Windows 原生 + Wasm | Linux 原生全量验收；wasm 构建 + FR-26 验收；macOS/Windows 未在 CI 验证 | 部分达标 |
+| NFR-08 | macOS/Linux/Windows 原生 + Wasm | Linux 原生全量验收；wasm 构建 + FR-26 验收；macOS 路径/库发现（`_NSGetExecutablePath`、`.dylib`）与 VMAF `TMPDIR`/`TEMP` 已加入；Windows 原生仍需移植（`popen`/`dlopen`） | 部分达标 |
 | NFR-09 | 模型/配置格式向前兼容 | 旧式 `key = value` 持续可用；JSON/YAML 可选 `version: 1` 锚点（未知版本拒绝）；`config-out` 回读闭环；ONNX 未知字段跳过 | 达标（策略见下） |
 | NFR-10 | 8 小时无崩溃；异常输入不退出 | 异常输入（截断 PPM 等）非信号退出并明确报错；soak smoke 5 s 0 失败；60 s 7871 轮、5 min 44410 轮（约 177,640 帧）0 失败；8 h 用 `--seconds 28800` | 达标（长测需专用时段） |
 | NFR-11 | 单帧解码/推理失败可跳过并记录 | `--skip-errors`：坏帧记录后继续，其余帧完成，摘要含 failed 计数 | 达标（`--in-dir` 路径） |
@@ -82,7 +82,7 @@ bash tools/nfr_matrix.sh
 ### NFR-07 / NFR-08 / NFR-10：保护与长测
 
 - **内存保护**：`--tile` 限制 GPU 中间缓冲（实测 tile 512 显存 84 MiB）；`--memory-limit-mb` 按输出分辨率估算单帧工作集（输入 + 输出 + 历史槽，4 B/像素），在分配前拒绝超限任务并提示降 scale / 用 tile；后端初始化失败时按 CUDA→WebGPU→CPU 回退。
-- **跨平台（NFR-08，部分）**：代码无平台专属依赖（CUDA 通过 `dlopen` 运行时加载），Linux 已全量验证；macOS/Windows 需在对应 runner 上执行同一套 `*_matrix.sh`，当前 CI 仅托管 Linux。
+- **跨平台（NFR-08，部分）**：Linux 已全量验证；macOS 的 `dlopen`/POSIX 路径已可构建，并补上 `_NSGetExecutablePath` 与 `libvsr_cuda.dylib` 查找；VMAF 临时流按 `TMPDIR`/`TEMP`/`TMP` 选择目录（回退 `/tmp`）。Windows 原生的 `popen`/`dlopen` 仍需条件编译移植（`_popen`/`LoadLibrary`），需在 Windows runner 上执行同一套 `*_matrix.sh` 验证；当前 CI 仅托管 Linux。
 - **8 小时长测（NFR-10）**：`tools/nfr_soak.sh` 循环序列任务并在首个失败时退出；CI/本机 smoke 用 5 s（实测 400+ 轮 0 失败），8 h 目标在专用机器上执行：
 
   ```bash

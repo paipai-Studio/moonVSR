@@ -6,6 +6,22 @@
 /// scores the whole sequence at the end.
 
 ///|
+/// NFR-08: temporary directory for VMAF streams. Honors TMPDIR/TEMP/TMP when
+/// set to an existing directory, otherwise falls back to /tmp.
+fn vmaf_temp_dir() -> String {
+  for name in ["TMPDIR", "TEMP", "TMP"] {
+    match @env.get_env_var(name) {
+      Some(dir) =>
+        if dir != "" && @fs.path_exists(dir) {
+          return dir
+        }
+      None => ()
+    }
+  }
+  "/tmp"
+}
+
+///|
 /// One prepared VMAF run: backend settings, temporary stream paths and the
 /// number of frame pairs recorded so far.
 pub struct VmafRun {
@@ -92,9 +108,12 @@ pub fn resolve_vmaf_run(
     )
   }
   let id = @env.now()
-  let ref_rgb = "/tmp/moonvsr_vmaf_\{id}_ref.rgb"
-  let dist_rgb = "/tmp/moonvsr_vmaf_\{id}_dist.rgb"
-  let log_path = "/tmp/moonvsr_vmaf_\{id}.json"
+  // NFR-08: honor the platform temporary directory; /tmp is only the last
+  // fallback so macOS/Linux keep their usual location.
+  let dir = vmaf_temp_dir()
+  let ref_rgb = dir + "/moonvsr_vmaf_\{id}_ref.rgb"
+  let dist_rgb = dir + "/moonvsr_vmaf_\{id}_dist.rgb"
+  let log_path = dir + "/moonvsr_vmaf_\{id}.json"
   @codec.vmaf_temp_reset(ref_rgb)
   @codec.vmaf_temp_reset(dist_rgb)
   Some({

@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <stdint.h>
+#endif
 
 static void *g_lib = NULL;
 static int g_tried = 0;
@@ -66,6 +70,24 @@ static int try_open(const char *path) {
 }
 
 // Binary lives at <root>/_build/native/<cfg>/build/cmd/main/main.exe
+#if defined(__APPLE__)
+static void project_root(char *out, size_t cap) {
+  char exe[PATH_MAX];
+  uint32_t size = (uint32_t)sizeof(exe);
+  if (_NSGetExecutablePath(exe, &size) != 0) {
+    snprintf(out, cap, ".");
+    return;
+  }
+  for (int i = 0; i < 7; i++) {
+    char *slash = strrchr(exe, '/');
+    if (slash == NULL) {
+      break;
+    }
+    *slash = '\0';
+  }
+  snprintf(out, cap, "%s", exe);
+}
+#else
 static void project_root(char *out, size_t cap) {
   char exe[PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
@@ -83,6 +105,7 @@ static void project_root(char *out, size_t cap) {
   }
   snprintf(out, cap, "%s", exe);
 }
+#endif
 
 static int ensure_loaded(void) {
   if (g_lib != NULL) {
@@ -106,6 +129,17 @@ static int ensure_loaded(void) {
   if (try_open(candidate) == 0) {
     return 0;
   }
+#if defined(__APPLE__)
+  // macOS uses .dylib; CUDA is optional there, so a miss simply falls back.
+  if (try_open("libvsr_cuda.dylib") == 0) {
+    return 0;
+  }
+  snprintf(candidate, sizeof(candidate), "%s/cuda/build/libvsr_cuda.dylib",
+           root);
+  if (try_open(candidate) == 0) {
+    return 0;
+  }
+#endif
   if (try_open("./cuda/build/libvsr_cuda.so") == 0) {
     return 0;
   }
