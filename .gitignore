@@ -57,3 +57,6 @@ __pycache__/
 
 # moon fetch local dependency sources (env bootstrap, not project content)
 .repos/
+
+# Jupyter notebook auto-generated checkpoint directories
+.ipynb_checkpoints/
