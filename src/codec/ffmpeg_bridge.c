@@ -74,8 +74,11 @@ int64_t vsr_decode_open(const char *cmd_data, int cmd_len) {
     return (int64_t)(intptr_t)f;
 }
 
-// Reads up to `cap` bytes from the ffmpeg pipe into `out`. Returns the bytes
-// actually read (0 on EOF, -1 on error, -2 on invalid handle).
+// Reads up to `cap` bytes from the ffmpeg pipe into `out`. The caller owns
+// the buffer; MoonBit-side callers pass the *entire* frame buffer each time
+// and slice the result in MoonBit (the slice is owned via Array[Byte], not
+// BytesView). Returns the bytes actually read (0 on EOF, -1 on error, -2 on
+// invalid handle).
 int vsr_decode_read(int64_t handle, unsigned char *out, int cap) {
     FILE *f = (FILE *)(intptr_t)handle;
     if (f == NULL || out == NULL || cap <= 0) {

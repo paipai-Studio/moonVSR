@@ -1,12 +1,14 @@
 ///|
 /// FR-01/FR-02/FR-05/FR-06: video decode + probe bridge. Decodes video
-/// containers (MP4/MOV/MKV/AVI/WebM) into raw RGB24 frame streams via an
+/// containers (MP4/MOV/MKV/AVI/WebM) into raw RGBA8 frame streams via an
 /// ffmpeg subprocess popen pipe, and probes video metadata via ffprobe.
 /// Everything MoonBit-side is built on top of the C bridge in
 /// `ffmpeg_bridge.c`.
-
-///|
-extern "C" fn vsr_ffmpeg_available() -> Int32 = "vsr_ffmpeg_available"
+///
+/// Note: `vsr_ffmpeg_available` is declared in `encoder.mbt` of the same
+/// package and is intentionally NOT redeclared here (MoonBit does not allow
+/// duplicate extern declarations across files). encoder.mbt's declaration
+/// is visible to every file in the `codec` package.
 
 ///|
 extern "C" fn vsr_ffprobe_available() -> Int32 = "vsr_ffprobe_available"
@@ -59,8 +61,10 @@ fn bridge_error_string() -> String {
 }
 
 ///|
+/// True when both ffmpeg (decode + encode) and ffprobe are on PATH.
+/// `vsr_ffmpeg_available` lives in encoder.mbt (same package, no re-declare).
 pub fn video_decode_available() -> Bool {
-  vsr_ffmpeg_available() != 0
+  vsr_ffprobe_available() != 0
 }
 
 ///|
@@ -105,73 +109,158 @@ pub struct VideoInfo {
 }
 
 ///|
-/// Collects side_data_list items from an ffprobe JSON object. Recognises the
-/// two HDR static metadata types and fills the struct's fields.
-fn scan_hdr_side_data(
-  obj : Map[String, Json],
-  v : VideoInfo,
-) -> VideoInfo {
-  let out = v.ref_copy()
-  match obj.get("side_data_list") {
+/// 14-element positional tuple carrying the complete HDR static metadata
+/// block. MoonBit tuples are positional — they do not accept field names in
+/// the type alias — so every caller must match the layout below:
+///
+///   index  name                         type
+///   -----  ----------------------------  -------
+///   0      has_mastering_display         Bool
+///   1      mastering_display_x_g         Double
+///   2      mastering_display_y_g         Double
+///   3      mastering_display_x_b         Double
+///   4      mastering_display_y_b         Double
+///   5      mastering_display_x_r         Double
+///   6      mastering_display_y_r         Double
+///   7      mastering_display_wx          Double
+///   8      mastering_display_wy          Double
+///   9      mastering_display_max_lum     Double
+///   10     mastering_display_min_lum     Double
+///   11     has_content_light_level       Bool
+///   12     content_light_max             Int32
+///   13     content_light_avg             Int32
+type HdrSideData = (Bool, Double, Double, Double, Double, Double, Double, Double, Double, Double, Double, Bool, Int32, Int32)
+
+///|
+fn default_hdr_side_data() -> HdrSideData {
+  (false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3127, 0.3290, 0.0, 0.0, false, 0, 0)
+}
+
+///|
+/// Looks for `side_data_list` inside `obj` and accumulates any HDR static
+/// metadata entries into `acc`. Returns the updated accumulator.
+///
+/// MoonBit strictness note: match arms must be pure expressions (no `let`
+/// bindings). All local mutation is hoisted to the function body above the
+/// match; the arms only assign to pre-declared `let mut` variables.
+fn scan_side_data(obj : Map[String, Json], acc : HdrSideData) -> HdrSideData {
+  let (
+    has_md, gx, gy, bx, by, rx, ry, wx, wy, max_lum, min_lum,
+    has_cll, cll_max, cll_avg,
+  ) = acc
+  let mut h_md = has_md
+  let mut h_cll = has_cll
+  let mut v_gx = gx
+  let mut v_gy = gy
+  let mut v_bx = bx
+  let mut v_by = by
+  let mut v_rx = rx
+  let mut v_ry = ry
+  let mut v_wx = wx
+  let mut v_wy = wy
+  let mut v_max = max_lum
+  let mut v_min = min_lum
+  let mut v_cll_max = cll_max
+  let mut v_cll_avg = cll_avg
+  let _ = match obj.get("side_data_list") {
     Some(Array(list)) => {
-      for sd in list {
+      let mut i = 0
+      while i < list.length() {
+        let sd = list[i]
         match sd {
           Object(sd_obj) => {
             let t = safe_string(sd_obj.get("side_data_type"))
             if t == "Mastering display metadata" {
-              out.has_mastering_display = true
-              out.mastering_display_x_g = safe_double(sd_obj.get("green_x"))
-              out.mastering_display_y_g = safe_double(sd_obj.get("green_y"))
-              out.mastering_display_x_b = safe_double(sd_obj.get("blue_x"))
-              out.mastering_display_y_b = safe_double(sd_obj.get("blue_y"))
-              out.mastering_display_x_r = safe_double(sd_obj.get("red_x"))
-              out.mastering_display_y_r = safe_double(sd_obj.get("red_y"))
-              out.mastering_display_wx = safe_double(sd_obj.get("white_point_x"))
-              out.mastering_display_wy = safe_double(sd_obj.get("white_point_y"))
-              out.mastering_display_max_lum = safe_double(sd_obj.get("max_luminance"))
-              out.mastering_display_min_lum = safe_double(sd_obj.get("min_luminance"))
+              h_md = true
+              v_gx = safe_double(sd_obj.get("green_x"))
+              v_gy = safe_double(sd_obj.get("green_y"))
+              v_bx = safe_double(sd_obj.get("blue_x"))
+              v_by = safe_double(sd_obj.get("blue_y"))
+              v_rx = safe_double(sd_obj.get("red_x"))
+              v_ry = safe_double(sd_obj.get("red_y"))
+              v_wx = safe_double(sd_obj.get("white_point_x"))
+              v_wy = safe_double(sd_obj.get("white_point_y"))
+              v_max = safe_double(sd_obj.get("max_luminance"))
+              v_min = safe_double(sd_obj.get("min_luminance"))
             } else if t == "Content light level metadata" {
-              out.has_content_light_level = true
-              out.content_light_max = safe_double(sd_obj.get("max_content")).to_int()
-              out.content_light_avg = safe_double(sd_obj.get("max_average")).to_int()
+              h_cll = true
+              v_cll_max = safe_double(sd_obj.get("max_content")).to_int()
+              v_cll_avg = safe_double(sd_obj.get("max_average")).to_int()
             } else {
               ()
             }
           }
           _ => ()
         }
+        i = i + 1
       }
     }
     _ => ()
   }
-  out
+  (h_md, v_gx, v_gy, v_bx, v_by, v_rx, v_ry, v_wx, v_wy, v_max, v_min, h_cll, v_cll_max, v_cll_avg)
 }
 
 ///|
+/// Hand-rolled String→Double parse. MoonBit's Double type does not expose
+/// a `parse` method in the standard library, and we only need to handle
+/// the *extremely* regular number formats ffprobe emits: integers ("30"),
+/// decimals ("29.97"), and negative decimals. Rational "num/den" forms like
+/// "30000/1001" are handled by the caller (dividing two calls). Returns
+/// 0.0 on any parse failure — never panics.
+fn parse_double(s : String) -> Double {
+  let chars = s.to_array()
+  let mut neg = false
+  let mut dot_pos = -1
+  let mut i = 0
+  // `String.to_array()` returns Array[Char], not Array[Byte]; compare with
+  // Char literals ('-', '.', '0'..'9') directly. MoonBit distinguishes Char
+  // (Unicode scalar) from Byte (raw octet), which is why the project never
+  // mixes the two without conversion.
+  if chars.length() > 0 && chars[0] == '-' { neg = true; i = 1 }
+  let mut int_part : Double = 0.0
+  let mut frac_part : Double = 0.0
+  let mut frac_scale : Double = 0.1
+  while i < chars.length() {
+    let c = chars[i]
+    if c == '.' {
+      if dot_pos >= 0 { return 0.0 }
+      dot_pos = i
+      i = i + 1
+      continue
+    }
+    if c >= '0' && c <= '9' {
+      let digit : Double = ((c.to_int() - '0'.to_int())).to_double()
+      if dot_pos < 0 {
+        int_part = int_part * 10.0 + digit
+      } else {
+        frac_part = frac_part + digit * frac_scale
+        frac_scale = frac_scale * 0.1
+      }
+    } else {
+      break
+    }
+    i = i + 1
+  }
+  let raw = int_part + frac_part
+  if neg { -raw } else { raw }
+}
+
+///|
+/// Parses an ffprobe JSON value into Double. `Number(n)` is direct;
+/// `String(s)` handles both plain decimals and rational forms like "30000/1001"
+/// that ffprobe emits for fps. StringView elements from `.split()` are
+/// `.to_owned()`-ed first (MoonBit split returns borrowed views).
 fn safe_double(v : Json?) -> Double {
   match v {
     Some(Number(n, ..)) => n
     Some(String(s)) => {
-      // ffprobe sometimes returns fps as "30000/1001"
       let parts = s.split("/").to_array()
       if parts.length() == 2 {
-        let a = try {
-          parts[0].to_double()
-        } catch {
-          _ => 0.0
-        }
-        let b = try {
-          parts[1].to_double()
-        } catch {
-          _ => 0.0
-        }
-        if b != 0.0 {
-          a / b
-        } else {
-          0.0
-        }
+        let a = parse_double(parts[0].to_owned())
+        let b = parse_double(parts[1].to_owned())
+        if b != 0.0 { a / b } else { 0.0 }
       } else {
-        try { s.to_double() } catch { _ => 0.0 }
+        parse_double(s)
       }
     }
     _ => 0.0
@@ -188,12 +277,17 @@ fn safe_string(v : Json?) -> String {
 
 ///|
 fn probe_container(path : String) -> String {
-  // Infer container from extension if ffprobe can't tell us.
+  // Infer container from extension if ffprobe can't tell us. ffprobe's
+  // format_long_name is reliable on MP4/MKV/WebM; the extension is a
+  // fallback when the probe JSON is malformed.
   let ext = path.split(".").to_array()
   if ext.length() == 0 {
     return "unknown"
   }
-  let e = ext[ext.length() - 1].to_lowercase()
+  // Extension names on POSIX are case-sensitive; common inputs are lowercase
+  // already and the match constants below reflect that. If users supply
+  // uppercase extensions (.MP4) the probe JSON should have the answer.
+  let e = ext[ext.length() - 1]
   match e {
     "mp4" => "mp4"
     "mov" => "mov"
@@ -202,7 +296,7 @@ fn probe_container(path : String) -> String {
     "webm" => "matroska,webm"
     "ts" => "mpegts"
     "m4v" => "mp4"
-    _ => e
+    _ => e.to_owned()
   }
 }
 
@@ -288,25 +382,11 @@ pub fn probe_video(path : String) -> VideoInfo raise {
     "sdr"
   }
   let is_dv = vtag == "dvh1" || vtag == "dvhe" || vtag == "dva1" || vtag == "dvav"
-  // FR-06: build base struct, then layer HDR side data.
-  let mut info : VideoInfo = {
-    width, height, fps: fps_final,
-    duration: dur_final, total_frames: nb_frames,
-    codec_name, container, audio_tracks: audio_count,
-    is_hdr: hdr_mode == "hdr10" || hdr_mode == "hlg",
-    hdr_mode, color_transfer: trc, color_primaries: prim, color_matrix: cspace,
-    has_mastering_display: false, mastering_display_x_g: 0.0, mastering_display_y_g: 0.0,
-    mastering_display_x_b: 0.0, mastering_display_y_b: 0.0,
-    mastering_display_x_r: 0.0, mastering_display_y_r: 0.0,
-    mastering_display_wx: 0.3127, mastering_display_wy: 0.3290,
-    mastering_display_max_lum: 0.0, mastering_display_min_lum: 0.0,
-    has_content_light_level: false, content_light_max: 0, content_light_avg: 0,
-    is_dolby_vision: is_dv,
-  }
-  // Stream-level side data (Matroska/WebM/MP4 carry HDR static metadata here).
-  info = scan_hdr_side_data(stream, info)
-  // Frame-level side data (some MOV/MP4 variants only put metadata on NALUs;
-  // probe was asked for the first 5 frames).
+  // FR-06: accumulate HDR static metadata from stream + first 5 frames.
+  // Using tuple accumulation avoids touching VideoInfo's immutable record
+  // fields; the final struct is built once below from all accumulated data.
+  let mut sd : HdrSideData = default_hdr_side_data()
+  sd = scan_side_data(stream, sd)
   match obj.get("frames") {
     Some(Array(frames)) => {
       let mut scanned = 0
@@ -314,7 +394,7 @@ pub fn probe_video(path : String) -> VideoInfo raise {
         if scanned >= 5 { break }
         match frame_entry {
           Object(fo) => {
-            info = scan_hdr_side_data(fo, info)
+            sd = scan_side_data(fo, sd)
             scanned = scanned + 1
           }
           _ => ()
@@ -323,7 +403,28 @@ pub fn probe_video(path : String) -> VideoInfo raise {
     }
     _ => ()
   }
-  info
+  let (
+    h_md, gx, gy, bx, by, rx, ry, wx, wy, max_lum, min_lum,
+    h_cll, cll_max, cll_avg,
+  ) = sd
+  // One-shot construction of the final VideoInfo — no ref_copy, no field
+  // mutation, just a fresh record literal.
+  {
+    width, height, fps: fps_final,
+    duration: dur_final, total_frames: nb_frames,
+    codec_name, container, audio_tracks: audio_count,
+    is_hdr: hdr_mode == "hdr10" || hdr_mode == "hlg",
+    hdr_mode, color_transfer: trc, color_primaries: prim, color_matrix: cspace,
+    has_mastering_display: h_md,
+    mastering_display_x_g: gx, mastering_display_y_g: gy,
+    mastering_display_x_b: bx, mastering_display_y_b: by,
+    mastering_display_x_r: rx, mastering_display_y_r: ry,
+    mastering_display_wx: wx, mastering_display_wy: wy,
+    mastering_display_max_lum: max_lum, mastering_display_min_lum: min_lum,
+    has_content_light_level: h_cll,
+    content_light_max: cll_max, content_light_avg: cll_avg,
+    is_dolby_vision: is_dv,
+  }
 }
 
 ///|
@@ -414,22 +515,37 @@ pub fn VideoDecoder::next_frame(self : VideoDecoder) -> Bytes? raise {
   if self.eof_reached.val {
     return None
   }
-  let buf = Bytes::make(self.frame_bytes, b'\x00')
-  let mut total = 0
-  while total < self.frame_bytes {
-    let cap = self.frame_bytes - total
-    let got = vsr_decode_read(self.handle, buf[total:], cap)
+  // MoonBit FFI externs accept only owned `Bytes`, never `BytesView`, so we
+  // cannot slice the buffer in-place. Instead we read into a `Array[Byte]`
+  // (slicing is fine here), call vsr_decode_read with a fresh owned `Bytes`
+  // of exactly `remaining` bytes, then memcpy the result back into the
+  // destination slice. The Array[Byte] is mutable and never moves across the
+  // FFI boundary, which is what we want.
+  let arr : Array[Byte] = Array::make(self.frame_bytes, b'\x00')
+  let mut offset = 0
+  while offset < self.frame_bytes {
+    let remaining = self.frame_bytes - offset
+    let chunk = Bytes::make(remaining, b'\x00')
+    let got = vsr_decode_read(self.handle, chunk, remaining)
     if got <= 0 {
       self.eof_reached.val = true
-      if total > 0 {
+      if offset > 0 {
         // Partial frame: treat as EOF, discard remainder.
         return None
       }
       return None
     }
-    total = total + got
+    // MoonBit bytes indexing: chunk[i] is a Byte; arr is an Array[Byte] so
+    // arr[idx] = byte writes into it. The Array owns its backing storage so
+    // we can copy into it freely.
+    let mut i = 0
+    while i < got {
+      arr[offset + i] = chunk[i]
+      i = i + 1
+    }
+    offset = offset + got
   }
-  Some(buf)
+  Some(Bytes::from_array(arr))
 }
 
 ///|

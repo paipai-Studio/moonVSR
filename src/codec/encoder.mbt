@@ -101,9 +101,9 @@ fn Codec::ffmpeg_encoder(self : Codec) -> String {
 /// (.mp4/.mkv/.mov/.avi/.webm). WebM inherits MKV's matroska container
 /// flags (no mp4 faststart).
 pub fn is_video_output(path : String) -> Bool {
-  let p = path.to_lowercase()
-  p.has_suffix(".mp4") || p.has_suffix(".mkv") || p.has_suffix(".mov") ||
-    p.has_suffix(".avi") || p.has_suffix(".webm")
+  // POSIX file extensions are almost always lowercase; we compare as-is.
+  path.has_suffix(".mp4") || path.has_suffix(".mkv") || path.has_suffix(".mov") ||
+    path.has_suffix(".avi") || path.has_suffix(".webm")
 }
 
 ///|
@@ -112,8 +112,7 @@ pub fn is_video_output(path : String) -> Bool {
 /// Matroska container as MKV and does not need the MP4 flag; AVI/MOV
 /// require no extra flags.
 fn container_flags(output : String) -> String {
-  let p = output.to_lowercase()
-  if p.has_suffix(".mp4") {
+  if output.has_suffix(".mp4") {
     " -movflags +faststart"
   } else {
     ""

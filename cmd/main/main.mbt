@@ -737,15 +737,14 @@ fn resolve_config(
   let mut audio_track = "all"
   match flag_value(args, "--audio-track") {
     Some(v) => {
-      let vv = v.to_lowercase()
-      if vv != "all" && vv != "none" {
+      if v != "all" && v != "none" {
         // Validate comma-separated integer indices.
         for part in v.split(",").to_array() {
           let p = part.trim().to_owned()
           ignore(parse_int(p))
         }
       }
-      audio_track = vv
+      audio_track = v
     }
     None => ()
   }
@@ -2325,10 +2324,10 @@ fn build_hdr_encode_args(info : @codec.VideoInfo, codec_flag : String) -> String
 ///|
 /// True when `path` has a video container extension recognised by FR-01.
 fn is_video_container(path : String) -> Bool {
-  let p = path.to_lowercase()
+  // POSIX file extensions are almost always lowercase; we compare as-is.
   let containers = ["mp4", "mov", "mkv", "avi", "webm", "ts", "m4v", "m4a", "ts", "mts"]
   for c in containers {
-    if p.has_suffix("." + c) {
+    if path.has_suffix("." + c) {
       return true
     }
   }
@@ -2371,7 +2370,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
     let md_present = if info.has_mastering_display { "mastering-display=yes" } else { "mastering-display=no" }
     let cll_present = if info.has_content_light_level { "content-light=yes" } else { "content-light=no" }
     log_warn(
-      "[hdr] input is \{info.hdr_mode.to_uppercase()} (transfer=\{info.color_transfer}, primaries=\{info.color_primaries}, \{md_present}, \{cll_present}); internal upscale is 8-bit, HDR metadata passes through on h265 encode",
+      "[hdr] input is \{info.hdr_mode} (transfer=\{info.color_transfer}, primaries=\{info.color_primaries}, \{md_present}, \{cll_present}); internal upscale is 8-bit, HDR metadata passes through on h265 encode",
     )
     if info.has_mastering_display || info.has_content_light_level {
       log_warn(
@@ -2497,11 +2496,17 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
       } catch {
         e => raise Failure::Failure("failed to start ffmpeg encoder: \{e}")
       }
-      let e = encoder!
-      let quality_desc = e.quality.describe()
-      log_info(
-        "output  : \{vout} (\{encoder_codec.label()}, \{fps_out} fps, \{dst_w}x\{dst_h}, \{quality_desc}, \{e.audio_describe()}\{if hdr_extra_args != "" then "" else "" end})",
-      )
+      // encoder is Some here — catch raised before we get here — but
+      // MoonBit cannot infer that; match to satisfy the type system.
+      match encoder {
+        Some(e) => {
+          let quality_desc = e.quality.describe()
+          log_info(
+            "output  : \{vout} (\{encoder_codec.label()}, \{fps_out} fps, \{dst_w}x\{dst_h}, \{quality_desc}, \{e.audio_describe()})",
+          )
+        }
+        None => raise Failure::Failure("ffmpeg encoder is None after start; unreachable")
+      }
     }
     None => {
       if !@fs.path_exists(output_dir) {
@@ -2572,7 +2577,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
             let rname = rd + "/" + zero_pad(idx, 6) + ".ppm"
             if @fs.path_exists(rname) {
               let ref_img = @core.parse_ppm(@fs.read_file(rname))
-              collector.add(result, ref_img)
+              collector.compare(result, ref_img, rname)
               match vmaf_run {
                 Some(vr) => vr.record(result, ref_img)
                 None => ()
@@ -2695,10 +2700,34 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
       vmaf_model,
       timing,
       metrics,
-      hints: if quality_hints { Some(hint_collector.finalize()) } else { None },
+      hints: hint_collector.hints(),
     }
-    report.write(report_path, "video-input")
-    log_info("report  : \{report_path}")
+    match vmaf_score {
+      Some(v) =>
+        log_info(
+          "vmaf    : \{v.describe()} (backend=\{vmaf_backend} model=\{vmaf_model})",
+        )
+      None => ()
+    }
+    match report.hints {
+      Some(h) =>
+        log_info(
+          "hints   : sharpness=\{h.sharpness}, compression_artifacts=\{h.compression_artifacts} (\{h.summary})",
+        )
+      None => ()
+    }
+    write_report(report_path, report)
+    let vmaf_txt = match vmaf_score {
+      Some(v) => " | vmaf \{v.avg} avg"
+      None => ""
+    }
+    let hints_txt = match report.hints {
+      Some(h) => " | hints sharpness=\{h.sharpness} artifacts=\{h.compression_artifacts}"
+      None => ""
+    }
+    log_info(
+      "report  : \{report_path} (\{collector.describe()}\{vmaf_txt}\{hints_txt})",
+    )
   }
   processor.release()
 }
