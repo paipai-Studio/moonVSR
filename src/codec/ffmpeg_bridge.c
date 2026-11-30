@@ -163,16 +163,12 @@ int vsr_probe_json(const char *path, int path_len, unsigned char *out, int cap) 
 }
 
 // --- UTILITY ---
-
-// Returns 1 when ffmpeg is reachable on PATH, 0 otherwise.
-int vsr_ffmpeg_available(void) {
-#if defined(_WIN32)
-    int rc = system("where ffmpeg >nul 2>nul");
-#else
-    int rc = system("command -v ffmpeg >/dev/null 2>&1");
-#endif
-    return rc == 0 ? 1 : 0;
-}
+//
+// `vsr_ffmpeg_available` lives in ffmpeg_encoder.c (same native-stub unit)
+// — this file intentionally does NOT redeclare it, otherwise the MoonBit
+// native-stub compiler (which merges all .c into one TU) hits a duplicate
+// symbol at link time. `vsr_ffprobe_available` stays here because encoder.c
+// has no need for ffprobe.
 
 // Returns 1 when ffprobe is reachable on PATH, 0 otherwise.
 int vsr_ffprobe_available(void) {
