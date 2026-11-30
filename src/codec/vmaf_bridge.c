@@ -9,7 +9,11 @@
 #include <string.h>
 #include <stdint.h>
 #include <errno.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <sys/wait.h>
+#endif
 
 static char g_vmaf_error[4096] = {0};
 
@@ -110,6 +114,11 @@ int vsr_vmaf_run_command(const char *cmd_data, int cmd_len) {
     return -1;
   }
   if (rc != 0) {
+#if defined(_WIN32)
+    // Windows system() returns the child exit code directly.
+    snprintf(g_vmaf_error, sizeof(g_vmaf_error),
+             "ffmpeg exited with status %d", rc);
+#else
     if (WIFEXITED(rc)) {
       snprintf(g_vmaf_error, sizeof(g_vmaf_error),
                "ffmpeg exited with status %d", WEXITSTATUS(rc));
@@ -120,6 +129,7 @@ int vsr_vmaf_run_command(const char *cmd_data, int cmd_len) {
       snprintf(g_vmaf_error, sizeof(g_vmaf_error),
                "ffmpeg exited with status %d", rc);
     }
+#endif
   }
   return rc;
 }

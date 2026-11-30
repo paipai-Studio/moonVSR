@@ -12,7 +12,7 @@
 #   N05  时域一致性：anti-flicker on 的帧间 MAD 低于 off
 #   N06  1080p 输出内存：CPU peak RSS <=1.5 GB；CUDA tile 512 显存 <=512 MB
 #   N07  并发/批处理/tile 参数可设置；--memory-limit-mb 在分配前拒绝超限任务
-#   N08  构建目标：wasm 产物存在（Linux 原生已验证）；macOS/TMPDIR 平台钩子存在
+#   N08  构建目标：wasm 产物存在（Linux 原生已验证）；macOS/Windows 平台钩子存在
 #   N09  向前兼容：旧式配置可加载；version=1 锚点接受、未知版本拒绝
 #   N10  异常输入不导致崩溃；连续处理 soak 短版无失败
 #   N11  单帧解码失败可跳过并记录（--skip-errors）
@@ -385,11 +385,14 @@ fi
 # platform temp dir for VMAF streams). Windows still needs a dedicated port.
 if grep -q "_NSGetExecutablePath" "$ROOT/src/cuda/vsr_cuda_bridge.c" \
     && grep -q "libvsr_cuda.dylib" "$ROOT/src/cuda/vsr_cuda_bridge.c" \
+    && grep -q "LoadLibraryA" "$ROOT/src/cuda/vsr_cuda_bridge.c" \
+    && grep -q "_popen" "$ROOT/src/codec/ffmpeg_encoder.c" \
+    && grep -q "where ffmpeg" "$ROOT/src/codec/ffmpeg_encoder.c" \
     && grep -q "TMPDIR" "$ROOT/cmd/main/vmaf.mbt" \
     && grep -q "TEMP" "$ROOT/cmd/main/vmaf.mbt"; then
-  report_pass "N08" "portable path/temp-dir hooks" "PASS (macOS exe path+dylib, TMPDIR/TEMP)"
+  report_pass "N08" "portable macOS/Windows hooks" "PASS (dylib/dll, _popen, TMPDIR/TEMP)"
 else
-  report_fail "N08" "portable path/temp-dir hooks" "FAIL (missing macOS/temp-dir hook)"
+  report_fail "N08" "portable macOS/Windows hooks" "FAIL (missing platform hook)"
 fi
 
 # N09: forward compatibility - legacy key = value config still loads

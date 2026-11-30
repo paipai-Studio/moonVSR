@@ -1560,8 +1560,8 @@ bash tools/nfr_matrix.sh
 | NFR-04 | 部分达标 | 显式 `--sharpen 1.4`：合成图 +1.59 dB / +0.032 SSIM；多内容平均 +1.68 dB 但 SSIM ≈0（无学习模型） |
 | NFR-05 | 达标 | anti-flicker 帧间 MAD 41.8 → 32.3；`tools/stability_demo.sh` 提供主观样例 |
 | NFR-06 | 达标 | 1080p 输出 CPU RSS ≤39 MB；CUDA `--tile 512` 显存 84 MiB |
-| NFR-07/09/10 | 达标 | `--memory-limit-mb` 分配前拒绝超限；配置 `version: 1` 锚点；soak 5 min 44410 轮 0 失败 |
-| NFR-08 | 部分达标 | Linux 原生 + wasm 已验收；macOS 路径/库发现与 VMAF `TMPDIR`/`TEMP` 已加入；Windows 原生仍需移植 |
+| NFR-07/09/10 | 达标 | `--memory-limit-mb` 分配前拒绝超限；配置 `version: 1` 锚点；soak 10 min 84507 轮 0 失败 |
+| NFR-08 | 部分达标 | Linux 原生 + wasm 已验收；macOS/Windows 条件编译（dylib/dll、`_popen`、TMPDIR/TEMP）已加入，尚未在对应 runner 验证 |
 | NFR-12/13 | 达标 | 加载前 SHA-256（`--model-sha256`）、默认无网络客户端、wasm 只用宿主传入路径 |
 | NFR-11 | 达标 | `--skip-errors`（`--in-dir`）：坏帧记录后继续，摘要含 failed 计数 |
 | NFR-14/15 | 达标 | 单测 + 30 余个矩阵脚本；错误/日志/配置字段统一文档；JSON 错误带 `kind` 类别码 |

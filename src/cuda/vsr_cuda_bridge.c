@@ -1,14 +1,47 @@
 // Runtime bridge to the CUDA backend. The .so is located at load time so the
 // MoonBit binary stays relocatable and CUDA remains an optional dependency.
-#include <dlfcn.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#if defined(_WIN32)
+#include <windows.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+typedef void *vsr_lib_t;
+static vsr_lib_t vsr_lib_open(const char *path) {
+  return (vsr_lib_t)LoadLibraryA(path);
+}
+static void *vsr_lib_sym(vsr_lib_t handle, const char *name) {
+  return (void *)GetProcAddress((HMODULE)handle, name);
+}
+static void vsr_lib_close(vsr_lib_t handle) { FreeLibrary((HMODULE)handle); }
+#else
+typedef void *vsr_lib_t;
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <stdint.h>
+#endif
+#include <dlfcn.h>
+#include <unistd.h>
+static vsr_lib_t vsr_lib_open(const char *path) {
+  return (vsr_lib_t)dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+}
+static void *vsr_lib_sym(vsr_lib_t handle, const char *name) {
+  return dlsym(handle, name);
+}
+static void vsr_lib_close(vsr_lib_t handle) { dlclose(handle); }
+#endif
+
+// Platform library file name: libvsr_cuda.so (Linux), .dylib (macOS),
+// vsr_cuda.dll (Windows).
+#if defined(_WIN32)
+#define VSR_CUDA_LIB_NAME "vsr_cuda.dll"
+#elif defined(__APPLE__)
+#define VSR_CUDA_LIB_NAME "libvsr_cuda.dylib"
+#else
+#define VSR_CUDA_LIB_NAME "libvsr_cuda.so"
 #endif
 
 static void *g_lib = NULL;
@@ -41,36 +74,58 @@ static shutdown_fn p_shutdown = NULL;
 static error_fn p_error = NULL;
 
 static int try_open(const char *path) {
-  void *h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+  vsr_lib_t h = vsr_lib_open(path);
   if (h == NULL) {
     return -1;
   }
-  p_available = (available_fn)dlsym(h, "vsr_cuda_available");
-  p_name = (name_fn)dlsym(h, "vsr_cuda_device_name");
-  p_mem = (mem_fn)dlsym(h, "vsr_cuda_device_memory_mb");
-  p_process = (process_fn)dlsym(h, "vsr_cuda_process");
-  p_reset = (reset_fn)dlsym(h, "vsr_cuda_reset");
-  p_shutdown = (shutdown_fn)dlsym(h, "vsr_cuda_shutdown");
-  p_error = (error_fn)dlsym(h, "vsr_cuda_last_error");
+  p_available = (available_fn)vsr_lib_sym(h, "vsr_cuda_available");
+  p_name = (name_fn)vsr_lib_sym(h, "vsr_cuda_device_name");
+  p_mem = (mem_fn)vsr_lib_sym(h, "vsr_cuda_device_memory_mb");
+  p_process = (process_fn)vsr_lib_sym(h, "vsr_cuda_process");
+  p_reset = (reset_fn)vsr_lib_sym(h, "vsr_cuda_reset");
+  p_shutdown = (shutdown_fn)vsr_lib_sym(h, "vsr_cuda_shutdown");
+  p_error = (error_fn)vsr_lib_sym(h, "vsr_cuda_last_error");
   if (p_available == NULL || p_name == NULL || p_mem == NULL ||
       p_process == NULL || p_reset == NULL || p_shutdown == NULL ||
       p_error == NULL) {
-    dlclose(h);
+    vsr_lib_close(h);
     p_available = NULL;
     return -2;
   }
   // FR-25: the batch entries are optional so older libvsr_cuda.so builds
   // keep working; MoonBit falls back to per-frame processing when missing.
-  p_batch_begin = (batch_begin_fn)dlsym(h, "vsr_cuda_batch_begin");
-  p_batch_upload = (batch_upload_fn)dlsym(h, "vsr_cuda_batch_upload");
-  p_batch_run = (batch_run_fn)dlsym(h, "vsr_cuda_batch_run");
-  p_batch_download = (batch_download_fn)dlsym(h, "vsr_cuda_batch_download");
-  g_lib = h;
+  p_batch_begin = (batch_begin_fn)vsr_lib_sym(h, "vsr_cuda_batch_begin");
+  p_batch_upload = (batch_upload_fn)vsr_lib_sym(h, "vsr_cuda_batch_upload");
+  p_batch_run = (batch_run_fn)vsr_lib_sym(h, "vsr_cuda_batch_run");
+  p_batch_download =
+      (batch_download_fn)vsr_lib_sym(h, "vsr_cuda_batch_download");
+  g_lib = (void *)h;
   return 0;
 }
 
 // Binary lives at <root>/_build/native/<cfg>/build/cmd/main/main.exe
-#if defined(__APPLE__)
+#if defined(_WIN32)
+static void project_root(char *out, size_t cap) {
+  char exe[PATH_MAX];
+  DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)sizeof(exe));
+  if (n == 0 || n >= (DWORD)sizeof(exe)) {
+    snprintf(out, cap, ".");
+    return;
+  }
+  exe[n] = '\0';
+  for (int i = 0; i < 7; i++) {
+    char *slash = strrchr(exe, '\\');
+    if (slash == NULL) {
+      slash = strrchr(exe, '/');
+    }
+    if (slash == NULL) {
+      break;
+    }
+    *slash = '\0';
+  }
+  snprintf(out, cap, "%s", exe);
+}
+#elif defined(__APPLE__)
 static void project_root(char *out, size_t cap) {
   char exe[PATH_MAX];
   uint32_t size = (uint32_t)sizeof(exe);
@@ -122,33 +177,23 @@ static int ensure_loaded(void) {
   if (env != NULL && *env != '\0' && try_open(env) == 0) {
     return 0;
   }
-  if (try_open("libvsr_cuda.so") == 0) {
+  if (try_open(VSR_CUDA_LIB_NAME) == 0) {
     return 0;
   }
-  snprintf(candidate, sizeof(candidate), "%s/cuda/build/libvsr_cuda.so", root);
+  snprintf(candidate, sizeof(candidate), "%s/cuda/build/%s", root,
+           VSR_CUDA_LIB_NAME);
   if (try_open(candidate) == 0) {
     return 0;
   }
-#if defined(__APPLE__)
-  // macOS uses .dylib; CUDA is optional there, so a miss simply falls back.
-  if (try_open("libvsr_cuda.dylib") == 0) {
+  if (try_open("./cuda/build/" VSR_CUDA_LIB_NAME) == 0) {
     return 0;
   }
-  snprintf(candidate, sizeof(candidate), "%s/cuda/build/libvsr_cuda.dylib",
-           root);
-  if (try_open(candidate) == 0) {
-    return 0;
-  }
-#endif
-  if (try_open("./cuda/build/libvsr_cuda.so") == 0) {
-    return 0;
-  }
-  if (try_open("cuda/build/libvsr_cuda.so") == 0) {
+  if (try_open("cuda/build/" VSR_CUDA_LIB_NAME) == 0) {
     return 0;
   }
   snprintf(g_err, sizeof(g_err),
-           "cannot load libvsr_cuda.so (tried $VSR_CUDA_LIB, ./cuda/build/, %s)",
-           candidate);
+           "cannot load %s (tried $VSR_CUDA_LIB, ./cuda/build/, %s)",
+           VSR_CUDA_LIB_NAME, candidate);
   return -1;
 }
 

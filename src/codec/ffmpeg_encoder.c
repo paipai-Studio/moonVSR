@@ -9,12 +9,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#if defined(_WIN32)
+#include <io.h>
+#define VSR_POPEN _popen
+#define VSR_PCLOSE _pclose
+#define VSR_POPEN_MODE "wb"
+#else
+#define VSR_POPEN popen
+#define VSR_PCLOSE pclose
+#define VSR_POPEN_MODE "w"
+#endif
 
 static char g_ffmpeg_error[512] = {0};
 
 // 1 when an ffmpeg binary is reachable on PATH, 0 otherwise.
 int vsr_ffmpeg_available(void) {
+#if defined(_WIN32)
+  int rc = system("where ffmpeg >nul 2>nul");
+#else
   int rc = system("command -v ffmpeg >/dev/null 2>&1");
+#endif
   return rc == 0 ? 1 : 0;
 }
 
@@ -28,7 +42,7 @@ void *vsr_ffmpeg_open(const char *cmd_data, int cmd_len) {
   }
   memcpy(buf, cmd_data, (size_t)cmd_len);
   buf[cmd_len] = '\0';
-  FILE *f = popen(buf, "w");
+  FILE *f = VSR_POPEN(buf, VSR_POPEN_MODE);
   if (f == NULL) {
     snprintf(g_ffmpeg_error, sizeof(g_ffmpeg_error), "popen failed");
     return NULL;
@@ -63,7 +77,7 @@ int vsr_ffmpeg_finish(long long handle) {
     snprintf(g_ffmpeg_error, sizeof(g_ffmpeg_error), "invalid finish argument");
     return -2;
   }
-  int rc = pclose(f);
+  int rc = VSR_PCLOSE(f);
   if (rc == -1) {
     snprintf(g_ffmpeg_error, sizeof(g_ffmpeg_error), "pclose failed");
     return -1;
