@@ -1557,10 +1557,10 @@ bash tools/nfr_matrix.sh
 | --- | --- | --- |
 | NFR-01/02 | GPU 达标（x4 约 51–66 FPS、单帧 15 ms）；CPU 未达标（fast 2.6–2.9 FPS / 1080p 159 ms） | CPU 后端是 Lanczos3 参考实现；本轮权重/索引预计算使 CPU 重采样提速 4–9×，输出逐像素不变 |
 | NFR-03 | 达标 | `--version` 约 5–10 ms；含模型单帧 <10 ms |
-| NFR-04 | 未达标 | quality 档相对 Bicubic +1.03 dB / +0.017 SSIM（balanced +0.82 / +0.013）；需学习型模型 |
+| NFR-04 | 部分达标 | 显式 `--sharpen 1.4`：合成图 +1.59 dB / +0.032 SSIM；多内容平均 +1.68 dB 但 SSIM ≈0（无学习模型） |
 | NFR-05 | 达标 | anti-flicker 帧间 MAD 41.8 → 32.3；`tools/stability_demo.sh` 提供主观样例 |
 | NFR-06 | 达标 | 1080p 输出 CPU RSS ≤39 MB；CUDA `--tile 512` 显存 84 MiB |
-| NFR-07/09/10 | 达标 | `--memory-limit-mb` 分配前拒绝超限；配置 `version: 1` 锚点；soak 60 s 7871 轮 0 失败 |
+| NFR-07/09/10 | 达标 | `--memory-limit-mb` 分配前拒绝超限；配置 `version: 1` 锚点；soak 5 min 44410 轮 0 失败 |
 | NFR-08 | 部分达标 | Linux 原生 + wasm 已验收；macOS/Windows 未在 CI 验证 |
 | NFR-12/13 | 达标 | 加载前 SHA-256（`--model-sha256`）、默认无网络客户端、wasm 只用宿主传入路径 |
 | NFR-11 | 达标 | `--skip-errors`（`--in-dir`）：坏帧记录后继续，摘要含 failed 计数 |

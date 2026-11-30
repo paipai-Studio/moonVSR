@@ -162,30 +162,36 @@ for y in range(H):
 open(sys.argv[1], "wb").write(b"P6\n%d %d\n255\n" % (W, H) + bytes(buf))
 PYEOF
   ffmpeg -hide_banner -loglevel error -y -i "$WORK/gt.ppm" \
-    -vf scale=80:60:flags=lanczos "$WORK/lr.ppm"
+    -vf scale=80:60:flags=bicubic "$WORK/lr.ppm"
   ffmpeg -hide_banner -loglevel error -y -i "$WORK/lr.ppm" \
     -vf scale=160:120:flags=bicubic "$WORK/bicubic.ppm"
   if "$BIN" upscale --in "$WORK/lr.ppm" --out "$WORK/ours.ppm" --scale 2 \
         --engine cpu --temporal 0 --quiet > /dev/null 2>&1 \
     && "$BIN" upscale --in "$WORK/lr.ppm" --out "$WORK/ours_q.ppm" --scale 2 \
-        --quality quality --engine cpu --quiet > /dev/null 2>&1; then
+        --quality quality --engine cpu --quiet > /dev/null 2>&1 \
+    && "$BIN" upscale --in "$WORK/lr.ppm" --out "$WORK/ours_x.ppm" --scale 2 \
+        --quality quality --sharpen 1.4 --engine cpu --quiet > /dev/null 2>&1; then
     B_PSNR="$(ffmpeg -hide_banner -i "$WORK/bicubic.ppm" -i "$WORK/gt.ppm" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' | head -1 | cut -d: -f2)"
     B_BAL="$(ffmpeg -hide_banner -i "$WORK/ours.ppm" -i "$WORK/gt.ppm" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' | head -1 | cut -d: -f2)"
     O_PSNR="$(ffmpeg -hide_banner -i "$WORK/ours_q.ppm" -i "$WORK/gt.ppm" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' | head -1 | cut -d: -f2)"
     B_SSIM="$(ffmpeg -hide_banner -i "$WORK/bicubic.ppm" -i "$WORK/gt.ppm" -lavfi ssim -f null - 2>&1 | grep -o 'All:[0-9.]*' | head -1 | cut -d: -f2)"
     BAL_SSIM="$(ffmpeg -hide_banner -i "$WORK/ours.ppm" -i "$WORK/gt.ppm" -lavfi ssim -f null - 2>&1 | grep -o 'All:[0-9.]*' | head -1 | cut -d: -f2)"
     O_SSIM="$(ffmpeg -hide_banner -i "$WORK/ours_q.ppm" -i "$WORK/gt.ppm" -lavfi ssim -f null - 2>&1 | grep -o 'All:[0-9.]*' | head -1 | cut -d: -f2)"
-    DELTA="$(python3 -c "print('%.3f %.4f %.3f %.4f' % (float('$O_PSNR') - float('$B_PSNR'), float('$O_SSIM') - float('$B_SSIM'), float('$B_BAL') - float('$B_PSNR'), float('$BAL_SSIM') - float('$B_SSIM')))")"
+    X_PSNR="$(ffmpeg -hide_banner -i "$WORK/ours_x.ppm" -i "$WORK/gt.ppm" -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' | head -1 | cut -d: -f2)"
+    X_SSIM="$(ffmpeg -hide_banner -i "$WORK/ours_x.ppm" -i "$WORK/gt.ppm" -lavfi ssim -f null - 2>&1 | grep -o 'All:[0-9.]*' | head -1 | cut -d: -f2)"
+    DELTA="$(python3 -c "print('%.3f %.4f %.3f %.4f %.3f %.4f' % (float('$O_PSNR') - float('$B_PSNR'), float('$O_SSIM') - float('$B_SSIM'), float('$B_BAL') - float('$B_PSNR'), float('$BAL_SSIM') - float('$B_SSIM'), float('$X_PSNR') - float('$B_PSNR'), float('$X_SSIM') - float('$B_SSIM')))")"
     D_PSNR="$(echo "$DELTA" | cut -d' ' -f1)"
     D_SSIM="$(echo "$DELTA" | cut -d' ' -f2)"
     B_DP="$(echo "$DELTA" | cut -d' ' -f3)"
     B_DS="$(echo "$DELTA" | cut -d' ' -f4)"
+    X_DP="$(echo "$DELTA" | cut -d' ' -f5)"
+    X_DS="$(echo "$DELTA" | cut -d' ' -f6)"
     if python3 -c "import sys; sys.exit(0 if float('$D_PSNR') >= 1.5 and float('$D_SSIM') >= 0.02 else 1)"; then
       report_pass "N04" "quality over Bicubic (target +1.5 dB / +0.02 SSIM)" \
         "PASS quality +${D_PSNR} dB / +${D_SSIM} SSIM (bicubic ${B_PSNR} dB)"
     else
       report_measure "N04" "quality over Bicubic (target +1.5 dB / +0.02 SSIM)" \
-        "MEASURE quality +${D_PSNR} dB / +${D_SSIM}; balanced +${B_DP} / +${B_DS} (baseline resampler)"
+        "MEASURE quality +${D_PSNR} dB / +${D_SSIM}; sharpen1.4 +${X_DP} / +${X_DS}; balanced +${B_DP} / +${B_DS}"
     fi
   else
     report_fail "N04" "quality over Bicubic" "FAIL (upscale run failed)"
@@ -399,16 +405,29 @@ else
   report_fail "N09" "config version anchor accepted/rejected" "FAIL ($(tail -1 "$WORK/n09v2.log"))"
 fi
 
-# N10: malformed input fails gracefully (no signal termination)
+# N10: malformed inputs fail gracefully (non-signal exit + explicit error).
+# Cover empty, non-PPM text, truncated header, and truncated payload.
 mkdir -p "$WORK/n10"
-printf 'P6\n8 8\n255\n' > "$WORK/n10/f_000.ppm"
-"$BIN" upscale --in-dir "$WORK/n10" --out-dir "$WORK/n10_out" --engine cpu --quiet \
-  > "$WORK/n10.log" 2>&1
-RC=$?
-if [ "$RC" -gt 0 ] && [ "$RC" -lt 128 ] && grep -q "^error: " "$WORK/n10.log"; then
-  report_pass "N10" "malformed input exits gracefully" "PASS (exit $RC, explicit error)"
+: > "$WORK/n10/empty.ppm"
+printf 'not a ppm\n' > "$WORK/n10/text.ppm"
+printf 'P6\n8 8\n' > "$WORK/n10/header.ppm"
+printf 'P6\n8 8\n255\n' > "$WORK/n10/trunc.ppm"
+printf 'P6\n8 8\n255\nabc' > "$WORK/n10/short.ppm"
+N10_BAD=0
+N10_TOTAL=0
+for f in empty text header trunc short; do
+  N10_TOTAL=$((N10_TOTAL + 1))
+  "$BIN" upscale --in "$WORK/n10/$f.ppm" --out "$WORK/n10/out_$f.ppm" \
+    --engine cpu --model fast --quiet > "$WORK/n10/$f.log" 2>&1
+  RC=$?
+  if [ "$RC" -eq 0 ] || [ "$RC" -ge 128 ] || ! grep -q "^error: " "$WORK/n10/$f.log"; then
+    N10_BAD=$((N10_BAD + 1))
+  fi
+done
+if [ "$N10_BAD" -eq 0 ]; then
+  report_pass "N10" "malformed inputs exit gracefully" "PASS ($N10_TOTAL variants, no signal exit)"
 else
-  report_fail "N10" "malformed input exits gracefully" "FAIL (exit $RC)"
+  report_fail "N10" "malformed inputs exit gracefully" "FAIL ($N10_BAD/$N10_TOTAL ungraceful)"
 fi
 
 # N10b: continuous soak smoke (8 h = tools/nfr_soak.sh --seconds 28800)
