@@ -26,8 +26,8 @@ bash tools/nfr_matrix.sh          # 性能/资源/稳定性/安全/兼容性用�
 
 | ID | 目标 | 实测 | 状态 |
 | --- | --- | --- | --- |
-| NFR-01 | 480p→1080p x4：CPU ≥20 FPS / GPU ≥60 FPS | GPU x4（3416×1920）53–66 FPS；GPU x2（1708×960）235 FPS；CPU 参考后端 0.33 FPS | GPU 临界达标；**CPU 未达标** |
-| NFR-02 | 单帧近实时（3 帧窗口）CPU ≤150 ms / GPU ≤50 ms | GPU x4 15–16 ms；CPU 960×540→1080p 约 1.4 s | GPU 达标；**CPU 未达标** |
+| NFR-01 | 480p→1080p x4：CPU ≥20 FPS / GPU ≥60 FPS | GPU x4（3416×1920）51–66 FPS；GPU x2（1708×960）190–246 FPS；CPU fast 参考 2.6–2.9 FPS（default 档约 0.5 FPS） | GPU 临界达标；**CPU 未达标** |
+| NFR-02 | 单帧近实时（3 帧窗口）CPU ≤150 ms / GPU ≤50 ms | GPU x4 15–16 ms；CPU 1080p 输出 fast avg 159 ms（min 147 ms），3 帧窗口默认档 avg 819 ms | GPU 达标；**CPU 未达标（fast 接近）** |
 | NFR-03 | 冷启动 ≤3 s；含模型 ≤10 s | `--version` 5–10 ms，`probe` ~0.56 s，含模型单帧 4–6 ms | 达标 |
 | NFR-04 | 相对 Bicubic PSNR +1.5 dB、SSIM +0.02 | quality 档 PSNR +1.03 dB、SSIM +0.017（balanced +0.82 / +0.013） | **未达标**（无学习模型） |
 | NFR-05 | 连续帧无可见闪烁，提供主观样例 | anti-flicker on/off 帧间 MAD 41.76 → 32.31；`tools/stability_demo.sh` 生成对比 mp4 | 达标（定性） |
@@ -46,10 +46,17 @@ bash tools/nfr_matrix.sh          # 性能/资源/稳定性/安全/兼容性用�
 
 ### NFR-01 / NFR-02：CPU 性能
 
-当前 `--engine cpu` 是**参考实现**（Lanczos3 重采样 + 锐化 + 时序融合），不是 INT8 模型推理，因此 CPU 吞吐（854×480 x4 约 0.33 FPS）与单帧延迟（960×540→1080p 约 1.4 s）都无法达到目标。
+当前 `--engine cpu` 是**参考实现**（Lanczos3 重采样 + 锐化 + 时序融合），不是 INT8 模型推理，因此 CPU 吞吐与单帧延迟仍达不到目标：fast 档 854×480 x4 约 2.6–2.9 FPS，1080p 输出 avg 159 ms / min 147 ms（默认 3 帧窗口约 819 ms）。
+
+本轮对 CPU 重采样做了两项**逐像素等价**的优化，输出 SHA-256 前后一致：
+
+- Lanczos 权重按输出列/行预计算（消除每像素 7 次 `sin` 求值）；
+- 源索引 clamp 预计算并内联像素读取（消除每 tap 的函数调用与边界分支）。
+
+效果：854×480 x4（fast）从约 1570 ms/帧降到约 356 ms/帧（4.4×），1080p 输出从约 1.4 s 降到 159 ms（约 9×）。仍与 20 FPS / 150 ms 目标有差距，`fast` 档已接近延迟目标。
 
 - 目标中的“INT8”属于模型推理路径；接入实际 INT8 超分模型（ONNX/自定义后端）后需重新测量。
-- GPU 路径在 x4 输出（3416×1920）为 53–66 FPS，处于 60 FPS 边界；`--scale 2`（1708×960，1080p 级）为 235 FPS。x4 的波动来自输出写回与机器负载。
+- GPU 路径在 x4 输出（3416×1920）为 51–66 FPS，处于 60 FPS 边界；`--scale 2`（1708×960，1080p 级）为 190–246 FPS。x4 的波动来自输出写回与机器负载。
 
 ### NFR-04：画质
 

@@ -25,25 +25,61 @@ fn write_pixel_3(
 }
 
 ///|
+/// Precomputes the window base and the 7 tap weights for every destination
+/// sample along one axis. The kernel only depends on the output index, so
+/// this turns per-pixel `sin` evaluations into a table lookup while keeping
+/// the exact same weights (and therefore pixel-identical output).
+fn lanczos_table(
+  dst_len : Int32,
+  src_len : Int32,
+) -> (Array[Int32], Array[Double]) {
+  let scale = dst_len.to_double() / src_len.to_double()
+  let bases : Array[Int32] = Array::make(dst_len, 0)
+  let weights : Array[Double] = Array::make(dst_len * LANCZOS_TAPS, 0.0)
+  for d in 0..<dst_len {
+    let center = source_center(d, scale)
+    let base = center.floor().to_int()
+    bases[d] = base
+    let w = lanczos_weights(center)
+    for i in 0..<LANCZOS_TAPS {
+      weights[d * LANCZOS_TAPS + i] = w[i]
+    }
+  }
+  (bases, weights)
+}
+
+///|
 /// Horizontal-only Lanczos3 resampling pass.
 pub fn upscale_horizontal(src : Image, dst_width : Int32) -> Image {
   let dst = Image::blank(dst_width, src.height)
-  let scale = dst_width.to_double() / src.width.to_double()
+  let (bases, table) = lanczos_table(dst_width, src.width)
+  let src_w = src.width
+  // Clamp each tap once; the inner loop then only does array reads.
+  let cols : Array[Int32] = Array::make(dst_width * LANCZOS_TAPS, 0)
+  for x in 0..<dst_width {
+    for i in 0..<LANCZOS_TAPS {
+      let mut sx = bases[x] - 3 + i
+      if sx < 0 {
+        sx = 0
+      } else if sx >= src_w {
+        sx = src_w - 1
+      }
+      cols[x * LANCZOS_TAPS + i] = sx
+    }
+  }
   for y in 0..<src.height {
+    let row = y * src_w
     for x in 0..<dst_width {
-      let center = source_center(x, scale)
-      let base = center.floor().to_int()
-      let weights = lanczos_weights(center)
       let mut sum_w = 0.0
       let mut r = 0.0
       let mut g = 0.0
       let mut b = 0.0
       for i in 0..<LANCZOS_TAPS {
-        let (sr, sg, sb) = src.sample_clamped(base - 3 + i, y)
-        let w = weights[i]
-        r = r + w * sr
-        g = g + w * sg
-        b = b + w * sb
+        let si = (row + cols[x * LANCZOS_TAPS + i]) * 4
+        let w = table[x * LANCZOS_TAPS + i]
+        r = r + w * src.pixels[si].to_double()
+        g = g + w * src.pixels[si + 1].to_double()
+        b = b + w * src.pixels[si + 2].to_double()
         sum_w = sum_w + w
       }
       if sum_w.abs() > 1.0e-12 {
@@ -61,22 +97,33 @@ pub fn upscale_horizontal(src : Image, dst_width : Int32) -> Image {
 /// Vertical-only Lanczos3 resampling pass.
 pub fn upscale_vertical(src : Image, dst_height : Int32) -> Image {
   let dst = Image::blank(src.width, dst_height)
-  let scale = dst_height.to_double() / src.height.to_double()
+  let (bases, table) = lanczos_table(dst_height, src.height)
+  let src_w = src.width
+  let src_h = src.height
+  let rows : Array[Int32] = Array::make(dst_height * LANCZOS_TAPS, 0)
   for y in 0..<dst_height {
-    let center = source_center(y, scale)
-    let base = center.floor().to_int()
-    let weights = lanczos_weights(center)
-    for x in 0..<src.width {
+    for i in 0..<LANCZOS_TAPS {
+      let mut sy = bases[y] - 3 + i
+      if sy < 0 {
+        sy = 0
+      } else if sy >= src_h {
+        sy = src_h - 1
+      }
+      rows[y * LANCZOS_TAPS + i] = sy
+    }
+  }
+  for y in 0..<dst_height {
+    for x in 0..<src_w {
       let mut sum_w = 0.0
       let mut r = 0.0
       let mut g = 0.0
       let mut b = 0.0
       for i in 0..<LANCZOS_TAPS {
-        let (sr, sg, sb) = src.sample_clamped(x, base - 3 + i)
-        let w = weights[i]
-        r = r + w * sr
-        g = g + w * sg
-        b = b + w * sb
+        let si = (rows[y * LANCZOS_TAPS + i] * src_w + x) * 4
+        let w = table[y * LANCZOS_TAPS + i]
+        r = r + w * src.pixels[si].to_double()
+        g = g + w * src.pixels[si + 1].to_double()
+        b = b + w * src.pixels[si + 2].to_double()
         sum_w = sum_w + w
       }
       if sum_w.abs() > 1.0e-12 {

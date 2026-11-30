@@ -5,8 +5,8 @@
 # 评审调整"。这些用例输出实测值（MEASURE）；仅当目标达成时计为 PASS，
 # 未达成不判 FAIL，避免把基线模型/测试机差异当成功能回归。
 #
-#   N01  GPU 480p x4 / x2 吞吐（MEASURE，CUDA 可用时）
-#   N02  GPU 480p x4 单帧延迟（目标 <=50 ms，CUDA 可用时）
+#   N01  GPU 480p x4 / x2 吞吐（MEASURE，CUDA 可用时）；CPU 参考路径吞吐（MEASURE）
+#   N02  GPU 480p x4 单帧延迟（目标 <=50 ms，CUDA 可用时）；CPU 1080p 输出延迟（MEASURE）
 #   N03  冷启动（--version <=3 s）与含模型加载（infer <=10 s）
 #   N04  相对 Bicubic 的画质提升（MEASURE：目标 +1.5 dB / +0.02 SSIM）
 #   N05  时域一致性：anti-flicker on 的帧间 MAD 低于 off
@@ -109,6 +109,16 @@ if [ "$HAS_CUDA" -eq 1 ]; then
 else
   report_skip "N01" "GPU throughput (target >=60 FPS)" "SKIP (CUDA unavailable)"
   report_skip "N02" "GPU single-frame latency (target <=50 ms)" "SKIP (CUDA unavailable)"
+fi
+# CPU reference path (Lanczos3, not an INT8 model): record the gap honestly.
+CPU_FPS="$("$BIN" bench --width 854 --height 480 --scale 4 --iters 3 --engine cpu --model fast \
+  2>&1 | tail -1 | grep -o '[0-9.]* fps' | head -1 | cut -d' ' -f1)"
+if python3 -c "import sys; sys.exit(0 if float('${CPU_FPS:-0}') >= 20.0 else 1)"; then
+  report_pass "N01" "CPU 480p x4 throughput (target >=20 FPS)" \
+    "PASS ${CPU_FPS} FPS (Lanczos3 reference)"
+else
+  report_measure "N01" "CPU 480p x4 throughput (target >=20 FPS)" \
+    "MEASURE ${CPU_FPS:-?} FPS (Lanczos3 reference, not an INT8 model)"
 fi
 
 # N03: cold start and model-loading time
@@ -296,6 +306,36 @@ PYEOF
   fi
 else
   report_skip "N06" "1080p CUDA tile 512 VRAM (target <=512 MB)" "SKIP (CUDA unavailable)"
+fi
+
+# N02 CPU: 1080p output single-frame latency. The target's "3-frame window"
+# case is the default (temporal 0.2 / window 3); the fast path is reported as
+# a lower bound.
+mkdir -p "$WORK/cpu1080/in"
+python3 - "$WORK/cpu1080/in" <<'PYEOF'
+import os, sys
+out = sys.argv[1]
+W, H, N = 960, 540, 3
+row = bytearray()
+for x in range(W):
+    row += bytes([(x * 5) % 256, (x * 3) % 256, (x * 7) % 256])
+for i in range(N):
+    with open(os.path.join(out, "f_%03d.ppm" % i), "wb") as f:
+        f.write(b"P6\n%d %d\n255\n" % (W, H) + bytes(row) * H)
+PYEOF
+"$BIN" upscale --in-dir "$WORK/cpu1080/in" --out-dir "$WORK/cpu1080/fast" --scale 2 \
+  --engine cpu --model fast --temporal 0 --quiet > "$WORK/cpu1080/fast.log" 2>&1
+"$BIN" upscale --in-dir "$WORK/cpu1080/in" --out-dir "$WORK/cpu1080/def" --scale 2 \
+  --engine cpu --temporal 0.2 --window 3 --quiet > "$WORK/cpu1080/def.log" 2>&1
+FAST_AVG="$(grep -o 'avg [0-9]* ms' "$WORK/cpu1080/fast.log" | head -1 | awk '{print $2}')"
+FAST_MIN="$(grep -o 'min [0-9]* ms' "$WORK/cpu1080/fast.log" | head -1 | awk '{print $2}')"
+DEF_AVG="$(grep -o 'avg [0-9]* ms' "$WORK/cpu1080/def.log" | head -1 | awk '{print $2}')"
+if python3 -c "import sys; sys.exit(0 if 0 < float('${DEF_AVG:-9999}') <= 150.0 else 1)"; then
+  report_pass "N02" "CPU 1080p output latency (target <=150 ms)" \
+    "PASS default avg ${DEF_AVG} ms (fast avg ${FAST_AVG}/min ${FAST_MIN})"
+else
+  report_measure "N02" "CPU 1080p output latency (target <=150 ms)" \
+    "MEASURE default avg ${DEF_AVG:-?} ms; fast avg ${FAST_AVG:-?}/min ${FAST_MIN:-?} ms"
 fi
 
 # N07: batch/concurrency knobs are settable and the run still completes

@@ -1555,7 +1555,7 @@ bash tools/nfr_matrix.sh
 
 | ID | 状态 | 说明 |
 | --- | --- | --- |
-| NFR-01/02 | GPU 达标（x4 约 53–66 FPS、单帧 15 ms）；CPU 未达标 | CPU 后端是 Lanczos3 参考实现，不是 INT8 模型推理 |
+| NFR-01/02 | GPU 达标（x4 约 51–66 FPS、单帧 15 ms）；CPU 未达标（fast 2.6–2.9 FPS / 1080p 159 ms） | CPU 后端是 Lanczos3 参考实现；本轮权重/索引预计算使 CPU 重采样提速 4–9×，输出逐像素不变 |
 | NFR-03 | 达标 | `--version` 约 5–10 ms；含模型单帧 <10 ms |
 | NFR-04 | 未达标 | quality 档相对 Bicubic +1.03 dB / +0.017 SSIM（balanced +0.82 / +0.013）；需学习型模型 |
 | NFR-05 | 达标 | anti-flicker 帧间 MAD 41.8 → 32.3；`tools/stability_demo.sh` 提供主观样例 |
