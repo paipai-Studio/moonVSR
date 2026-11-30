@@ -56,8 +56,10 @@ src/onnx/       ONNX 模型加载（FR-21）
   model.mbt         ModelProto 解析 + 版本号/shape 自动校验
   adapter.mbt       OnnxAdapter（统一接口实现）+ NCHW 桥接
 src/codec/      视频编码 / 质量后端
-  encoder.mbt       ffmpeg 编码、码控与音轨封装（FR-30/31/32）
+  encoder.mbt       ffmpeg 编码、码控与音轨封装；输出容器自动识别（.mp4/.mkv/.mov/.avi/.webm，FR-30）
   ffmpeg_encoder.c  ffmpeg 编码桥：popen 流式喂帧，H.264/H.265 封装（FR-30）
+  video_decode.mbt  视频解码 + 元信息探测：VideoDecoder（流式 RGB24）、probe_video（ffprobe JSON → 分辨率/fps/codec/HDR 标签）、时间/帧范围构造（FR-01/02/05/06）
+  ffmpeg_bridge.c   ffmpeg/ffprobe popen 桥：解码管道 open/read/close + ffprobe JSON 采集 + 二进制可用性探测
   vmaf.mbt          VMAF 后端编排、libvmaf JSON 解析（FR-41）
   vmaf_bridge.c     临时 RGB24 流写入 / 后端命令执行（FR-41）
 src/api/        可选本地 HTTP API（FR-53）
@@ -131,6 +133,25 @@ moon build --target native --release
 ./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --sharpen 0.6 --temporal 0.2 --window 3 --engine auto
 
+# 视频容器直接输入（FR-01/02）：CLI 内部自动 probe + ffmpeg 解码，
+# 与 bash 脚本 tools/ffmpeg_vsr.sh 功能等价但无需外部抽帧/编码管道。
+# --in 扩展名为视频容器（.mp4/.mov/.mkv/.avi/.webm/.ts/.m4v/.mts）时自动路由。
+./moonbit-vsr upscale --in in.mp4 --out out_2x.mp4 --scale 2
+./moonbit-vsr upscale --in in.mkv  --out out_4x.mkv  --scale 4 --sharpen 0.6 --temporal 0.2
+./moonbit-vsr upscale --in in.mov  --out out.avi     --scale 2 --tile 256
+./moonbit-vsr upscale --in in.webm --out-dir frames_out/ --scale 2   # 视频 → PPM 帧
+
+# 视频输入指定片段（FR-05）：时间区间 5~20 秒，或帧范围 100~500（闭区间）
+./moonbit-vsr upscale --in in.mp4 --out clip.mp4 --scale 2 --start 5.0 --end 20.0
+./moonbit-vsr upscale --in in.mp4 --out clip.mp4 --scale 2 --start-frame 100 --end-frame 500
+
+# 音轨选择（FR-04）：--audio-track all（默认）/ none / 0,2（索引逗号分隔）
+./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2 --audio-track none
+./moonbit-vsr upscale --in in.mkv --out out.mkv --scale 2 --audio-track 1
+
+# HDR 输入（FR-06）会自动检测 color_transfer / codec_tag 并显式提示，
+# 不静默降级；DV 动态元数据不保留，会单独 WARNING。
+
 # 流水线配置（FR-12）：模型预设 / tile 分块 / 配置文件复现
 ./moonbit-vsr upscale --in-dir frames/ --out-dir out/ --scale 2 \
     --model fast --tile 256 --config-out effective.cfg   # 保存生效配置
@@ -198,12 +219,18 @@ result  : PASS  (8 项通过, 0 项告警, 0 项失败)
 ### 试运行 / 视频端到端
 
 ```bash
-tools/demo.sh                  # 自动生成测试视频，对比双线性/双三次/moonVSR
-tools/demo.sh 4                # 4 倍
+# 自动生成测试视频，对比双线性/双三次/moonVSR
+tools/demo.sh
+tools/demo.sh 4
+
+# 方式一：CLI 原生视频输入（推荐，无需外部抽帧/编码管道）
+./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2 --sharpen 0.6 --temporal 0.2
+
+# 方式二：bash 脚本包装（等价于方式一，但提供更多音轨透传与片段选择控制）
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ```
 
-脚本流程（4 步）：`ffmpeg` 抽帧 → GPU 逐帧超分（同进程保持时序状态）→ `ffmpeg` 按原帧率重编码并保留音轨/SAR → 输出一致性校验。
+CLI 原生路径（`run_upscale_video`）的内部流程与 bash 脚本等价：`ffprobe` 探测元信息（分辨率/fps/codec/HDR 标签）→ `ffmpeg -f rawvideo -pix_fmt rgb24 pipe:1` 解码管道 → MoonBit `VideoDecoder` 逐帧读取 → 复用 `Processor` 管线（三后端自动路由）→ `FfmpegEncoder` 流式喂帧编码。bash 脚本保留作为能力等价的替代路径，两者输出逐像素一致。
 
 ## 实测数据
 
@@ -274,7 +301,17 @@ tools/precision_matrix.sh         # FR-22 FP32/FP16/INT8 精度切换与输出�
 
 ### 容器支持矩阵（FR-01）
 
+CLI 原生视频输入（`run_upscale_video`）与 bash 脚本包装两条路径均覆盖 MP4/MOV/MKV/AVI/WebM，内部统一走 `VideoDecoder` + `ffmpeg_bridge.c` popen 解码管道。CLI 路径通过 `--in` 扩展名自动路由，bash 脚本路径使用 `tools/ffmpeg_vsr.sh`：
+
 ```bash
+# CLI 原生路径：--in 扩展名自动识别视频容器
+./moonbit-vsr upscale --in in.mp4  --out out.mp4  --scale 2
+./moonbit-vsr upscale --in in.mov  --out out.mov  --scale 2
+./moonbit-vsr upscale --in in.mkv  --out out.mkv  --scale 2
+./moonbit-vsr upscale --in in.avi  --out out.avi  --scale 2
+./moonbit-vsr upscale --in in.webm --out out.webm --scale 2
+
+# bash 脚本路径（验收矩阵使用）
 tools/container_matrix.sh                 # 10s 样本 + 解码检查 + 完整超分管线
 tools/container_matrix.sh --decode-only   # 只做解码检查（缓存命中时约 3 秒）
 tools/container_matrix.sh --seconds 3     # 调试用短样本（文件名 sample_3s.*，不覆盖 10s 样本）
@@ -295,7 +332,17 @@ tools/container_matrix.sh --regen         # 忽略缓存，强制重新生成样
 
 ### 音轨透传与选择（FR-04）
 
-`tools/ffmpeg_vsr.sh` 的音频始终 `-c:a copy`（透传不重编码），支持选择与顺序控制：
+CLI 原生路径通过 `--audio-track` 参数控制视频输入时的音轨处理：
+
+```bash
+# CLI 原生路径：video input 时 --audio-track 选择音轨
+./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2          # 默认不处理音轨（decoder -an）
+./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2 --audio-track none    # 明确丢弃音轨
+./moonbit-vsr upscale --in in.mkv --out out.mkv --scale 2 --audio-track 0,2    # 保留第 1、3 条
+./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2 --audio in.wav       # mux 外部音轨文件（AAC 重编码 + -shortest）
+```
+
+bash 脚本路径始终 `-c:a copy`（透传不重编码），能力更完整：
 
 ```bash
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2                # 透传全部音轨（默认）
@@ -391,14 +438,17 @@ audio=1
 
 ### 指定时间区间 / 帧范围处理（FR-05）
 
-`tools/ffmpeg_vsr.sh` 支持只处理片段，起止帧误差 0（验收要求 ≤ 1 帧）：
+CLI 原生路径与 bash 脚本均支持只处理片段，起止帧误差 0（验收要求 ≤ 1 帧）：
 
 ```bash
-# 时间区间（秒，半开 [start,end)，按帧率映射到帧）
+# CLI 原生路径（时间区间、帧范围两套选择器均可）
+./moonbit-vsr upscale --in in.mp4 --out clip.mp4 --scale 2 --start 1.0 --end 2.0
+./moonbit-vsr upscale --in in.mp4 --out clip.mp4 --scale 2 --start-frame 30 --end-frame 59
+./moonbit-vsr upscale --in in.mp4 --out clip.mp4 --scale 2 --end 0.5
+
+# bash 脚本路径（等价）
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --start 1.0 --end 2.0
-# 帧范围（0 起，闭区间）
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2 --start-frame 30 --end-frame 59
-# 单边界：只给起点（处理到片尾）或只给终点（从片头）
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 --end 0.5
 ```
 
@@ -421,7 +471,16 @@ tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 --end 0.5
 
 ### HDR10 / HLG 元数据识别与保留（FR-06）
 
-管线开始时识别 HDR 输入并给出明确提示，不静默降级：
+CLI 原生路径（`run_upscale_video`）通过 `probe_video()` → ffprobe JSON 解析视频流的 `color_transfer`、`color_primaries`、`color_space`、`codec_tag_string`：
+
+| 检测逻辑 | 识别结果 |
+| --- | --- |
+| `color_transfer = smpte2084` | HDR10（PQ） |
+| `color_transfer = arib-std-b67` | HLG |
+| `codec_tag_string ∈ {dvh1, dvhe, dva1, dvav}` | Dolby Vision（额外 WARNING） |
+| 两者均不满足 | SDR |
+
+两种路径（CLI 原生 + bash 脚本）均在管线开始时显式提示，不静默降级：
 
 ```
 [hdr] input: HDR10 (transfer=smpte2084 primaries=bt2020 mastering-display=yes light-level=yes)
@@ -1086,12 +1145,12 @@ moonrun _build/wasm/release/build/cmd/wasm/wasm.wasm \
 
 实测 **FR-26：10/10 通过**（单测另含 flag 解析/必选参数/usage 断言 3 项）。单元测试覆盖：wasm CLI flag 解析、必选参数缺失的明确报错、usage 文本内容。
 
-### 视频输出：MP4/MKV + H.264/H.265（FR-30）
+### 视频输出：容器自动识别 + H.264/H.265（FR-30）
 
-序列模式（`--in-dir` / `--in-raw`）支持 `--out <video.mp4|video.mkv>` 直接输出编码视频：超分帧流式送入 ffmpeg 子进程（native-stub popen 桥）编码封装。`src/codec` 包封装编码器（native-only，与 cuda 包同模式）：
+序列模式（`--in-dir` / `--in-raw`）与视频输入模式（`--in video.mp4`）均支持 `--out <video>` 直接输出编码视频。超分帧流式送入 ffmpeg 子进程（native-stub popen 桥）编码封装：
 
+- **容器自动识别**：`src/codec.encoder.is_video_output()` 按扩展名路由，当前支持 `.mp4`（+movflags +faststart 边下边播）、`.mkv`、`.mov`、`.avi`、`.webm`（均走 matroska 封装，无 mp4 faststart 标记）；
 - **codec 选择**：`--codec h264|h265`（默认 h264；`hevc` 作为 h265 别名），映射 libx264/libx265；非法值明确拒绝；
-- **容器跟随扩展名**：`.mp4` 加 `+movflags +faststart`（边下边播）；`.mkv` 用 matroska 封装；
 - **播放器兼容性**：输出固定 `yuv420p`（8bit 4:2:0），最大化常见播放器/浏览器可解码性；实测 ffprobe 断言 codec/分辨率/帧数/像素格式 + 解码往返平均像素误差 6.32/255（有损编码正常质量）；
 - **与帧输出互斥**：`--out-dir`（帧目录，支持 FR-17 resume、FR-25 batch）与 `--out`（视频）二选一；视频模式不支持 `--resume`（明确报错）；单帧 `upscale --in x.ppm --out y.mp4` 明确报错引导序列模式；
 - **ffmpeg 缺失**：PATH 上找不到 ffmpeg 时明确报错（编码依赖 ffmpeg 的 x264/x265）；`--fps`（默认 24，1..240）设定视频帧率。
@@ -1104,6 +1163,10 @@ CLI 用法：
 # H.265 MKV
 ./moonbit-vsr upscale --in-raw clip.rgb24 --raw-format rgb24 --width 640 --height 360 \
   --out out.mkv --codec h265 --fps 30
+# 视频输入 → MOV / AVI / WebM（容器随 --out 扩展名自动选择）
+./moonbit-vsr upscale --in in.mp4 --out out.mov --scale 2
+./moonbit-vsr upscale --in in.mkv --out out.avi --scale 4
+./moonbit-vsr upscale --in in.webm --out out.webm --scale 2
 ```
 
 验收脚本 `tools/encode_matrix.sh` 实测：

@@ -274,16 +274,18 @@ pub fn build_decode_command(
   }
   let fps_s = fps.to_string()
   // Input path single-quoted; -an drops audio (we handle audio separately if
-  // needed via a second ffmpeg pass). pipe:1 = stdout.
+  // needed via a second ffmpeg pass). pipe:1 = stdout. Output is RGBA8 so
+  // callers can hand the bytes straight to Image::from_rgba_bytes without a
+  // second colour-space conversion.
   let cmd =
     "ffmpeg -v error -i '" + input + "' -an" + range_args +
-    " -f rawvideo -pix_fmt rgb24 -r " + fps_s + " pipe:1"
+    " -f rawvideo -pix_fmt rgba -r " + fps_s + " pipe:1"
   @utf8.encode(cmd)
 }
 
 ///|
 /// Streaming decoder: reads frames one at a time. The caller supplies the
-/// expected frame size (width * height * 3 bytes for RGB24); `next_frame`
+/// expected frame size (width * height * 4 bytes for RGBA8); `next_frame`
 /// blocks until one full frame is available or EOF.
 pub struct VideoDecoder {
   handle : Int64
@@ -317,13 +319,13 @@ pub fn VideoDecoder::open(
   }
   {
     handle,
-    frame_bytes: width * height * 3,
+    frame_bytes: width * height * 4,
     eof_reached: Ref(false),
   }
 }
 
 ///|
-/// Reads one full RGB24 frame; returns None on EOF.
+/// Reads one full RGBA8 frame; returns None on EOF.
 pub fn VideoDecoder::next_frame(self : VideoDecoder) -> Bytes? raise {
   if self.eof_reached.val {
     return None

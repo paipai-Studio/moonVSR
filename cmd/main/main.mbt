@@ -2358,6 +2358,31 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
   }
   let fps_i = info.fps.to_int()
   let fps_out = if fps_i <= 0 { 25 } else { fps_i }
+  // --- estimate total frames for progress % ---
+  // nb_frames is stream-level and may be missing (Matroska/WebM); fall back
+  // to format.duration * fps, clamped to what we actually expect to process
+  // after range selectors. Unknown → -1 means percentage shows "--".
+  let src_total = if info.total_frames > 0 {
+    info.total_frames
+  } else if info.duration > 0.0 && fps_out > 0 {
+    (info.duration * fps_out.to_double()).to_int()
+  } else {
+    0
+  }
+  let total_frames = if cfg.start_frame >= 0 && cfg.end_frame > cfg.start_frame {
+    cfg.end_frame - cfg.start_frame + 1
+  } else if src_total > 0 {
+    // Time-range selectors don't give us an exact frame count up front, but a
+    // half-open [start,end) bounds the work. If neither selector applies, we
+    // fall back to the full stream total.
+    if cfg.start_seconds >= 0.0 || cfg.end_seconds > 0.0 {
+      src_total // approximate; ffmpeg handles the exact slice
+    } else {
+      src_total
+    }
+  } else {
+    -1
+  }
   // --- open decoder ---
   let decoder = try {
     @codec.VideoDecoder::open(
@@ -2378,6 +2403,10 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
   )
   log_info("batch   : " + processor.batch_status(options, cfg.batch))
   let quiet = has_flag(args, "--quiet") || !info_enabled()
+  let codec_flag = match flag_value(args, "--codec") {
+    Some(v) => v
+    None => "h264"
+  }
   let mut encoder : @codec.FfmpegEncoder? = None
   match video_out {
     Some(vout) => {
@@ -2399,10 +2428,6 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
             }
             _ => "" // no audio file = no second input (decoder output is already -an)
           }
-      }
-      let codec_flag = match flag_value(args, "--codec") {
-        Some(v) => v
-        None => "h264"
       }
       let quality = @codec.VideoQuality::from_flags(
         flag_value(args, "--crf"),
@@ -2434,19 +2459,49 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
       log_info("output  : \{output_dir} (\{dst_w}x\{dst_h}, PPM frames)")
     }
   }
-  // --- frame loop ---
+  // FR-33: quality report bookkeeping (same chain as run_upscale_dir/raw).
+  let report_path = match flag_value(args, "--report") {
+    Some(v) => v
+    None => ""
+  }
+  let ref_dir_opt = match flag_value(args, "--ref-dir") {
+    Some(rd) => {
+      if report_path == "" {
+        raise Failure::Failure("--ref-dir requires --report (FR-33)")
+      }
+      if !@fs.path_exists(rd) {
+        raise Failure::Failure("reference directory not found: \{rd}")
+      }
+      Some(rd)
+    }
+    None => None
+  }
+  // FR-41/FR-42: VMAF bookkeeping + no-reference hints (both require --report).
+  let vmaf_run = resolve_vmaf_run(args, report_path, ref_dir_opt)
+  let quality_hints = resolve_quality_hints(args, report_path)
+  let hint_collector = HintCollector::create()
+  let collector = MetricsCollector::create()
+  // --- frame loop with full progress + timing + metrics ---
   let mut idx = 0
   let mut done = 0
-  let mut start_time = @env.now()
+  let started = @env.now()
+  let mut total_ms : UInt64 = 0UL
+  let mut min_ms : UInt64 = 0UL
+  let mut max_ms : UInt64 = 0UL
   while true {
     let raw = decoder.next_frame()
     match raw {
       Some(bytes) => {
+        let group_started = @env.now()
         let img = @core.Image::from_rgba_bytes(info.width, info.height, bytes)
         let result = try {
           processor.process(img, options)
         } catch {
           e => raise Failure::Failure("frame \{idx} failed: \{e}")
+        }
+        // FR-42: accumulate no-reference hints from every produced frame.
+        if quality_hints {
+          hint_collector.add(result)
         }
         match encoder {
           Some(enc) => {
@@ -2460,16 +2515,44 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
             )
           }
         }
+        // FR-40/FR-41: optional GT metrics (PSNR/SSIM + VMAF) from ref-dir.
+        match ref_dir_opt {
+          Some(rd) => {
+            let rname = rd + "/" + zero_pad(idx, 6) + ".ppm"
+            if @fs.path_exists(rname) {
+              let ref_img = @core.parse_ppm(@fs.read_file(rname))
+              collector.add(result, ref_img)
+              match vmaf_run {
+                Some(vr) => vr.record(result, ref_img)
+                None => ()
+              }
+            }
+          }
+          None => ()
+        }
+        let frame_ms = @env.now() - group_started
         done = done + 1
         idx = idx + 1
+        total_ms = total_ms + frame_ms
+        if done == 1 || frame_ms < min_ms {
+          min_ms = frame_ms
+        }
+        if frame_ms > max_ms {
+          max_ms = frame_ms
+        }
         if !quiet {
-          // Simple line-based progress every 30 frames or every 5 sec.
-          let now = @env.now()
-          let elapsed = (now - start_time) / 1000000UL
-          if done % 30 == 0 || (elapsed >= 5000000UL && done % 1 == 0) {
-            log_info("progress: \{done} frames done")
-            start_time = now
+          let elapsed = @env.now() - started
+          let avg_ms = if done > 0 { elapsed / done.to_uint64() } else { 0UL }
+          let eta_ms = if total_frames > 0 && done < total_frames {
+            (total_frames - done).to_uint64() * avg_ms
+          } else {
+            0UL
           }
+          log_progress(
+            "video", done,
+            if total_frames > 0 { total_frames } else { done },
+            frame_ms, avg_ms, eta_ms, "",
+          )
         }
       }
       None => {
@@ -2478,17 +2561,93 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
       }
     }
   }
+  let elapsed = @env.now() - started
+  let avg_total = if done > 0 { total_ms / done.to_uint64() } else { 0UL }
+  let fps = if elapsed > 0UL {
+    done.to_double() * 1000.0 / elapsed.to_double()
+  } else {
+    0.0
+  }
+  let scale_x = cfg.scale.to_string()
+  log_info(
+    "summary : \{done} frames | total \{elapsed} ms | avg \{avg_total} ms | min \{min_ms} ms | max \{max_ms} ms | \{fps.to_int()} fps | scale x\{scale_x}",
+  )
   let final_frames = done
+  let codec_label = @codec.Codec::parse(codec_flag).label()
   match encoder {
     Some(enc) => {
       let total = try { enc.finish() } catch {
         e => raise Failure::Failure("ffmpeg encoder failed: \{e}")
       }
-      log_info("done    : \{total} frames encoded")
+      log_info(
+        "done    : \{total} frames encoded (\{codec_label}, \{fps_out} fps, \{dst_w}x\{dst_h}, \{enc.quality.describe()}, \{enc.audio_describe()})",
+      )
     }
     None => {
       log_info("done    : \{final_frames} frames written to \{output_dir}")
     }
+  }
+  // FR-33: quality report (JSON/CSV). Mirrors the run_upscale_dir chain so
+  // video-input runs produce the same report shape as sequence runs.
+  if report_path != "" {
+    let expect_w = dst_w
+    let expect_h = dst_h
+    let vmaf_score = match vmaf_run {
+      Some(vr) => vr.finish(expect_w, expect_h, fps_out)
+      None => None
+    }
+    let vmaf_backend = match vmaf_run {
+      Some(vr) => vr.backend
+      None => "off"
+    }
+    let vmaf_model = match vmaf_run {
+      Some(vr) => vr.model
+      None => ""
+    }
+    let timing = ReportTiming::{
+      total_ms,
+      frames: done,
+      avg_ms: avg_total,
+      min_ms,
+      max_ms,
+      fps,
+    }
+    let metrics = match collector.metrics() {
+      Some(m) =>
+        Some(ReportMetrics::{
+          psnr_avg: m.psnr_avg,
+          psnr_min: m.psnr_min,
+          psnr_max: m.psnr_max,
+          ssim_avg: m.ssim_avg,
+          ssim_min: m.ssim_min,
+          ssim_max: m.ssim_max,
+          frames_compared: m.frames_compared,
+          vmaf: match vmaf_score {
+            Some(v) =>
+              Some(ReportVmaf::{
+                avg: v.avg,
+                min: v.min,
+                max: v.max,
+                frames: v.frames,
+              })
+            None => None
+          },
+        })
+      None => None
+    }
+    let report = QualityReport::{
+      cfg,
+      codec: codec_label,
+      video_fps: fps_out,
+      is_video: video_out is Some(_),
+      vmaf_backend,
+      vmaf_model,
+      timing,
+      metrics,
+      hints: if quality_hints { Some(hint_collector.finalize()) } else { None },
+    }
+    report.write(report_path, "video-input")
+    log_info("report  : \{report_path}")
   }
   processor.release()
 }
