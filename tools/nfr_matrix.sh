@@ -16,9 +16,10 @@
 #   N09  向前兼容：旧式配置可加载；version=1 锚点接受、未知版本拒绝
 #   N10  异常输入不导致崩溃；连续处理 soak 短版无失败
 #   N11  单帧解码失败可跳过并记录（--skip-errors）
-#   N12  模型加载前哈希与格式校验
+#   N12  模型加载前哈希与格式校验；源码默认不包含网络客户端
 #   N13  wasm 入口不访问固定系统路径/网络（输入输出只走显式参数）
 #   N14  单测/E2E 由 CI 的 moon test + *_matrix.sh 覆盖（本脚本只做说明）
+#   N15  JSON 错误事件带稳定类别码（usage/config/model/input/io/resource/runtime）
 #
 #   tools/nfr_matrix.sh
 set -uo pipefail
@@ -447,6 +448,16 @@ else
   report_fail "N12" "model sha256 pin + format validation" "FAIL ($(tail -1 "$WORK/n12_fail.log"))"
 fi
 
+# N12: no network client in the core/CLI code (the local API server is the
+# only socket user and binds locally).
+NET_HITS="$(grep -rEn "(https?://|fetch\(|curl )" "$ROOT/src" "$ROOT/cmd" \
+  --include=*.mbt 2>/dev/null | grep -v "/src/api/" || true)"
+if [ -z "$NET_HITS" ]; then
+  report_pass "N12" "no network client outside the local API" "PASS (offline by default)"
+else
+  report_fail "N12" "no network client outside the local API" "FAIL ($(echo "$NET_HITS" | head -1))"
+fi
+
 # N13: wasm entry only touches paths passed by the host (no fixed system
 # paths, no network); the sandbox itself is enforced by the wasm host FS.
 if ! grep -Eq "(/tmp/|/etc/|/home/|https?://|fetch\()" "$ROOT"/cmd/wasm/*.mbt; then
@@ -457,6 +468,27 @@ fi
 
 # N14: unit + E2E coverage is provided by CI (informational)
 report_skip "N14" "unit + end-to-end coverage" "INFO (moon test + 30+ *_matrix.sh in CI)"
+
+# N15: JSON error events expose stable categories
+printf '{bad' > "$WORK/bad.json"
+"$BIN" frobnicate --log-format json > "$WORK/n15a.log" 2>&1 || true
+"$BIN" upscale --in "$WORK/does_not_exist.ppm" --out "$WORK/n15.ppm" \
+  --log-format json > "$WORK/n15b.log" 2>&1 || true
+"$BIN" upscale --in "$WORK/n03.ppm" --out "$WORK/n15c.ppm" --config "$WORK/bad.json" \
+  --log-format json > "$WORK/n15c.log" 2>&1 || true
+if python3 - "$WORK/n15a.log" "$WORK/n15b.log" "$WORK/n15c.log" <<'PYEOF'
+import json, sys
+kinds = []
+for path in sys.argv[1:]:
+    line = next(l for l in open(path) if l.strip())
+    kinds.append(json.loads(line).get("kind"))
+assert kinds == ["usage", "io", "config"], kinds
+PYEOF
+then
+  report_pass "N15" "json error categories are stable" "PASS (usage/io/config)"
+else
+  report_fail "N15" "json error categories are stable" "FAIL (unexpected kind)"
+fi
 
 echo "----------------------------------------------------------------------------------------------------"
 if [ "$FAILED" -eq 0 ]; then

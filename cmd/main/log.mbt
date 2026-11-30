@@ -143,12 +143,46 @@ pub fn debug_enabled() -> Bool {
 }
 
 ///|
+///|
+/// NFR-15: stable error categories so tooling can react to JSON error events
+/// without parsing human text. Categories are derived from the message
+/// (usage / config / model / input / io / resource / runtime).
+pub fn classify_error(msg : String) -> String {
+  let lower = msg.to_lower()
+  if lower.contains("unknown command") || lower.contains("requires a value") ||
+    lower.contains("invalid --") || lower.contains("--help") ||
+    lower.contains("missing --") {
+    "usage"
+  } else if lower.contains("config") {
+    "config"
+  } else if lower.contains("model") || lower.contains("sha256") ||
+    lower.contains("onnx") {
+    "model"
+  } else if lower.contains("no such file") || lower.contains("read") ||
+    lower.contains("write") || lower.contains("open ") ||
+    lower.contains("directory") || lower.contains("path") {
+    "io"
+  } else if lower.contains("ppm") || lower.contains("frame") ||
+    lower.contains("raw") || lower.contains("truncated") {
+    "input"
+  } else if lower.contains("memory") || lower.contains("exceeds --memory") {
+    "resource"
+  } else {
+    "runtime"
+  }
+}
+
+///|
 fn emit_log(level : String, msg : String) -> Unit {
   if log_format_kind.val == 1 {
-    let obj : Map[String, Json] = Map::from_array([
+    let fields : Array[(String, Json)] = [
       ("level", Json::string(level)),
       ("message", Json::string(msg)),
-    ])
+    ]
+    if level == "error" {
+      fields.push(("kind", Json::string(classify_error(msg))))
+    }
+    let obj : Map[String, Json] = Map::from_array(fields)
     println(Json::object(obj).stringify())
   } else {
     println(msg)
