@@ -27,6 +27,16 @@ extern "C" fn vsr_ffmpeg_finish(handle : Int64) -> Int32 = "vsr_ffmpeg_finish"
 extern "C" fn vsr_ffmpeg_last_error(buf : Bytes, cap : Int32) -> Int32 = "vsr_ffmpeg_last_error"
 
 ///|
+#borrow(old_data)
+#borrow(new_data)
+extern "C" fn vsr_ffmpeg_rename(
+  old_data : Bytes,
+  old_len : Int32,
+  new_data : Bytes,
+  new_len : Int32,
+) -> Int32 = "vsr_ffmpeg_rename"
+
+///|
 fn c_buffer_to_string(buf : Bytes) -> String {
   let length = buf.length()
   let mut n = 0
@@ -274,6 +284,9 @@ pub struct FfmpegEncoder {
   // (empty = no passthrough input) and the track selection ("all"/"0,2").
   audio_from : String
   audio_selection : String
+  // FR-01: source display rotation in degrees (0 = none). Injected into the
+  // finished output via stream copy in finish() — see rotation_inject.
+  rotation : Int32
 }
 
 ///|
@@ -477,9 +490,6 @@ pub fn FfmpegEncoder::start(
   } else {
     ""
   }
-  // Explicit stream mapping so the second input (audio source) can never
-  // leak a second video stream into the output.
-  let map_video = if audio_passthrough != "" { " -map 0:v:0" } else { "" }
   // FR-01: carry the source sample aspect ratio into the output. setsar takes
   // "num/den" — ffprobe emits "num:den", and a raw colon would be eaten as the
   // filter-arg separator (e.g. setsar=9:8 -> sar=9, max=8).
@@ -490,25 +500,31 @@ pub fn FfmpegEncoder::start(
   }
   // FR-01 rotation passthrough: each muxer understands its own metadata key
   // (MP4/MOV: rotate; Matroska/WebM: rotation). Unknown containers skip it.
-  let rotation_flag = if rotation != 0 {
-    if output.has_suffix(".mp4") || output.has_suffix(".mov") || output.has_suffix(".m4v") {
-      " -metadata:s:v:0 rotate=\{rotation}"
-    } else if output.has_suffix(".mkv") || output.has_suffix(".webm") {
-      " -metadata:s:v:0 rotation=\{rotation}"
-    } else {
-      ""
-    }
+  // Note: on ffmpeg 4.2.x this encode-time write is silently dropped (the
+  // muxer only honours it on -c copy) — finish() re-injects via stream copy.
+  let rotation_key = if rotation != 0 {
+    rotation_meta_key(output)
   } else {
     ""
   }
+  let rotation_flag = if rotation_key != "" {
+    " -metadata:s:v:0 \{rotation_key}=\{rotation}"
+  } else {
+    ""
+  }
+  // Exactly ONE explicit `-map 0:v:0`: the second (audio passthrough) input
+  // can never leak a video stream into the output. A previously duplicated
+  // map (`-map 0:v:0` twice) made ffmpeg silently emit a second, rotation-
+  // metadata-less copy of the video track — bloating files and confusing
+  // stream-order-based rotation checks.
   let cmd =
-    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input}\{audio_passthrough} -map 0:v:0\{map_video}\{sar_flag}\{rotation_flag} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{extra_args}\{movflags} \{shell_quote(output)}"
+    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input}\{audio_passthrough} -map 0:v:0\{sar_flag}\{rotation_flag} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{extra_args}\{movflags} \{shell_quote(output)}"
   let cmd_bytes = @utf8.encode(cmd)
   let handle = vsr_ffmpeg_open(cmd_bytes, cmd_bytes.length())
   if handle == 0L {
     raise Failure::Failure("failed to start ffmpeg: " + codec_error_string())
   }
-  { handle, width, height, frames: Ref(0), output, codec, quality, audio, audio_from, audio_selection }
+  { handle, width, height, frames: Ref(0), output, codec, quality, audio, audio_from, audio_selection, rotation }
 }
 
 ///|
@@ -543,6 +559,8 @@ pub fn FfmpegEncoder::write_frame(
 ///|
 /// Closes ffmpeg's stdin and waits for the encoder. Returns the frame count
 /// that was streamed. Raises when ffmpeg reports a non-zero exit status.
+/// After a successful encode, a non-zero source display rotation is injected
+/// into the output via stream copy (see rotation_inject).
 pub fn FfmpegEncoder::finish(self : FfmpegEncoder) -> Int32 raise {
   let rc = vsr_ffmpeg_finish(self.handle)
   if rc != 0 {
@@ -550,7 +568,107 @@ pub fn FfmpegEncoder::finish(self : FfmpegEncoder) -> Int32 raise {
       "ffmpeg encoding failed for \{self.output}: " + codec_error_string(),
     )
   }
+  if self.rotation != 0 {
+    ignore(rotation_inject(self.output, self.rotation))
+  }
   self.frames.val
+}
+
+///|
+/// Display-rotation metadata key for the output container: the MP4 family
+/// uses `rotate`, Matroska/WebM use `rotation`; unknown containers return ""
+/// (no write, no inject).
+fn rotation_meta_key(output : String) -> String {
+  if output.has_suffix(".mp4") || output.has_suffix(".mov") || output.has_suffix(".m4v") {
+    "rotate"
+  } else if output.has_suffix(".mkv") || output.has_suffix(".webm") {
+    "rotation"
+  } else {
+    ""
+  }
+}
+
+///|
+/// Rotation-inject temporary path: out.mp4 -> out.rotinj.mp4 (extension kept,
+/// the muxer is chosen by extension). Unknown containers return the path
+/// unchanged (the caller never injects in that case).
+fn rotation_tmp_path(output : String) -> String {
+  let ext = if output.has_suffix(".mp4") {
+    ".mp4"
+  } else if output.has_suffix(".mov") {
+    ".mov"
+  } else if output.has_suffix(".m4v") {
+    ".m4v"
+  } else if output.has_suffix(".mkv") {
+    ".mkv"
+  } else if output.has_suffix(".webm") {
+    ".webm"
+  } else {
+    ""
+  }
+  if ext == "" {
+    output
+  } else {
+    output.substring(start=0, end=output.length() - ext.length()) + ".rotinj" + ext
+  }
+}
+
+///|
+/// Builds the stream-copy inject command: `ffmpeg -y -i <encoded> -map 0:v:0
+/// -map 0:a? -c copy -metadata:s:v:0 <key>=<rot> [faststart] <injected>`.
+/// Kept as a standalone function so wbtest can pin the critical constraints:
+/// `-c copy` is the only path the muxer actually honours the rotation
+/// metadata on; the streams must be mapped EXPLICITLY (`-map 0:v:0 -map 0:a?`)
+/// because a whole-file `-map 0` makes this ffmpeg silently drop the
+/// per-stream metadata (rotation would be lost again); `?` tolerates
+/// video-only outputs.
+fn build_rotation_inject_command(
+  encoded : String,
+  injected : String,
+  rotation : Int32,
+) -> Bytes {
+  let key = rotation_meta_key(encoded)
+  let cmd =
+    "ffmpeg -y -loglevel error -i " + shell_quote(encoded) +
+    " -map 0:v:0 -map 0:a? -c copy -metadata:s:v:0 \{key}=\{rotation}" +
+    container_flags(injected) + " " + shell_quote(injected)
+  @utf8.encode(cmd)
+}
+
+///|
+/// Injects the display rotation into a finished output: encode result is
+/// stream-copied into a temp file with the rotation metadata, then atomically
+/// swapped over the output path. Needed because the muxers here (ffmpeg
+/// 4.2.x) silently drop `-metadata rotate/rotation` on the re-encode path —
+/// portrait phone recordings would come out sideways in players — while the
+/// stream-copy path writes the Display Matrix / ROTATION tag properly.
+/// Any failure cleans up the temp file and returns false; the untouched
+/// encode output stays in place (correct picture, missing rotation metadata)
+/// and the caller's post-write check reports the [rotate] warning.
+fn rotation_inject(output : String, rotation : Int32) -> Bool {
+  if rotation_meta_key(output) == "" {
+    return false
+  }
+  let tmp = rotation_tmp_path(output)
+  let cmd_bytes = build_rotation_inject_command(output, tmp, rotation)
+  if vsr_vmaf_run_command(cmd_bytes, cmd_bytes.length()) != 0 {
+    let cleanup = @utf8.encode(tmp)
+    ignore(vsr_vmaf_remove(cleanup, cleanup.length()))
+    return false
+  }
+  let tmp_bytes = @utf8.encode(tmp)
+  let out_bytes = @utf8.encode(output)
+  let ok = vsr_ffmpeg_rename(
+    tmp_bytes,
+    tmp_bytes.length(),
+    out_bytes,
+    out_bytes.length(),
+  ) == 0
+  if !ok {
+    let cleanup = @utf8.encode(tmp)
+    ignore(vsr_vmaf_remove(cleanup, cleanup.length()))
+  }
+  ok
 }
 
 ///|

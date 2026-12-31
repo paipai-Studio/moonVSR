@@ -2733,10 +2733,10 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
       log_info(
         "done    : \{total} frames encoded (\{codec_label}, \{fps_out} fps, \{dst_w}x\{dst_h}, \{enc.quality.describe()}, \{enc.audio_describe()})",
       )
-      // FR-01 旋转保持（写后校验）：encoder 会把源旋转按容器写回
-      // （MP4: rotate、MKV: rotation），但老版 ffmpeg（< 4.3）的 muxer
-      // 不响应这两个 metadata 键（-display_rotation 需要 6.0+）。写后
-      // 探测输出，未保持时明确警告，杜绝竖拍视频静默变横向。
+      // FR-01 旋转保持（写后校验）：encoder 在编码时按容器写旋转 metadata，
+      // 并在编码完成后用流复制注入兜底（实测 ffmpeg 4.2.x 的 muxer 仅在
+      // -c copy 时写 Display Matrix/ROTATION，重编码路径静默丢弃）。写后
+      // 探测输出，仍未保持时明确警告，杜绝竖拍视频静默变横向。
       if info.rotation != 0 {
         match flag_value(args, "--out") {
           Some(vout_path) => {
@@ -2747,7 +2747,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
             }
             if out_rot != info.rotation {
               log_warn(
-                "[rotate] source display rotation \{info.rotation} deg was NOT carried into the output (this ffmpeg's muxer ignores rotate/rotation metadata; -display_rotation needs ffmpeg 6.0+); rotated sources may display sideways",
+                "[rotate] source display rotation \{info.rotation} deg was NOT carried into the output (encode-time metadata write and stream-copy inject both failed on this ffmpeg); rotated sources may display sideways",
               )
             }
           }

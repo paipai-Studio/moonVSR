@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <errno.h>
 #if defined(_WIN32)
 #include <io.h>
 #define VSR_POPEN _popen
@@ -96,4 +97,33 @@ int vsr_ffmpeg_last_error(char *buf, int cap) {
   }
   snprintf(buf, (size_t)cap, "%s", g_ffmpeg_error);
   return (int)strlen(buf);
+}
+
+// Renames old_path to new_path, atomically replacing the target. Used by the
+// rotation inject step to swap the stream-copied file over the encoded one.
+int vsr_ffmpeg_rename(const char *old_data, int old_len,
+                      const char *new_data, int new_len) {
+  char old_path[4096], new_path[4096];
+  if (old_data == NULL || old_len < 0 || old_len >= (int)sizeof(old_path) ||
+      new_data == NULL || new_len < 0 || new_len >= (int)sizeof(new_path)) {
+    snprintf(g_ffmpeg_error, sizeof(g_ffmpeg_error),
+             "rename path too long or invalid");
+    return -1;
+  }
+  memcpy(old_path, old_data, (size_t)old_len);
+  old_path[old_len] = '\0';
+  memcpy(new_path, new_data, (size_t)new_len);
+  new_path[new_len] = '\0';
+#if defined(_WIN32)
+  // POSIX rename() atomically replaces; Windows rename() fails when the
+  // target exists, so drop it first.
+  remove(new_path);
+#endif
+  if (rename(old_path, new_path) != 0) {
+    snprintf(g_ffmpeg_error, sizeof(g_ffmpeg_error),
+             "rename %.2048s -> %.2048s failed: %s", old_path, new_path,
+             strerror(errno));
+    return -1;
+  }
+  return 0;
 }

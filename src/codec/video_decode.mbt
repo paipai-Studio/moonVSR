@@ -525,8 +525,18 @@ pub fn build_decode_command(
   // round-trips where the tail block timestamps collide with the previous
   // frame). Output is RGBA8 so callers can hand the bytes straight to
   // Image::from_rgba_bytes without a second colour-space conversion.
+  //
+  // FR-01 rotation: `-noautorotate` is mandatory for rotated (portrait phone)
+  // sources. Without it ffmpeg physically transposes every frame per the
+  // Display Matrix (e.g. 320x180 + rotate=90 decodes as 180x320), while the
+  // caller reads frames at the probe's encoded dimensions — same byte count,
+  // so nothing errors out, but every frame comes out garbled. Frames must
+  // stay in the source's encoded orientation; the display rotation is
+  // preserved via container metadata by the encoder's rotate/rotation write
+  // back (both verified effective on the ffmpeg 4.2 muxers here), keeping the
+  // output structurally identical to the source.
   let cmd =
-    "ffmpeg -v error -i '" + input + "' -an" + range_args +
+    "ffmpeg -v error -noautorotate -i '" + input + "' -an" + range_args +
     " -f rawvideo -pix_fmt rgba -vsync 0 pipe:1"
   @utf8.encode(cmd)
 }

@@ -164,6 +164,21 @@ ensure_sample sample_rot90.mp4 \
   ffmpeg -v error -y -i "$SAMPLES/sample_ntsc.mp4" -c copy -metadata:s:v:0 rotate=90 \
     "$SAMPLES/sample_rot90.mp4"
 
+# N14 方向样本：红|蓝水平拼接（左红右蓝，方向可判定），再按容器写 rotate=90。
+# 专用于校验旋转源的"画面编码方向"——左红右蓝一旦被解码端 autorotate 物理转置
+# 或按错误尺寸读帧错乱，左右红蓝差即消失，用例立刻失败。
+ensure_sample sample_orient.mp4 \
+  ffmpeg -v error -y \
+    -f lavfi -i "color=c=red:size=160x180:rate=30:duration=$SECONDS_PER_SAMPLE" \
+    -f lavfi -i "color=c=blue:size=160x180:rate=30:duration=$SECONDS_PER_SAMPLE" \
+    -filter_complex "[0:v][1:v]hstack=inputs=2" \
+    -pix_fmt yuv420p -c:v libx264 \
+    "$SAMPLES/sample_orient.mp4"
+
+ensure_sample sample_orient_rot90.mp4 \
+  ffmpeg -v error -y -i "$SAMPLES/sample_orient.mp4" -c copy -metadata:s:v:0 rotate=90 \
+    "$SAMPLES/sample_orient_rot90.mp4"
+
 # ------------------------------------------------------------------ cases --
 echo "case  request                         detail"
 echo "---------------------------------------------------------------------------"
@@ -262,9 +277,9 @@ else
   fail_line N12 "显式 h265 + SDR run" "$WORK/run_N12.log"
 fi
 
-# N13 旋转保持：probe 检测源旋转并按容器写回；写后校验保证不静默丢失
-# （新版 ffmpeg：输出 rotation 与源一致；老版 muxer 不写 rotation 时必须
-# 出现明确的 [rotate] 警告行，二者其一即通过）。
+# N13 旋转 metadata 保持：probe 检测源旋转并按容器写回（MP4 rotate= /
+# MKV rotation=，本机 muxer 实测有效）；写后校验保证不静默丢失——老版
+# muxer 不写 rotation 时必须出现明确的 [rotate] 警告行，二者其一即通过。
 rot_of() { # <file> -> Display Matrix rotation（无则 0）
   ffprobe -v error -print_format json -show_streams "$1" 2>/dev/null | python3 -c "
 import json, sys
@@ -282,15 +297,58 @@ print(r)
 if run_up N13 "$SAMPLES/sample_rot90.mp4" "$WORK/n13.mp4"; then
   srot="$(rot_of "$SAMPLES/sample_rot90.mp4")"
   orot="$(rot_of "$WORK/n13.mp4")"
+  vcnt="$(ffprobe -v error -select_streams v -show_entries stream=index -of csv=p=0 "$WORK/n13.mp4" 2>/dev/null | grep -c '[0-9]')"
   warns="$(grep -c '\[rotate\]' "$WORK/run_N13.log" 2>/dev/null || true)"
-  if [ "${srot:-0}" != "0" ] && { [ "$orot" = "$srot" ] || [ "${warns:-0}" -ge 1 ]; }; then
-    ok_line N13 "旋转保持（源=${srot}deg 输出=${orot}deg 警告=${warns}）"
+  if [ "${srot:-0}" != "0" ] && [ "${vcnt:-0}" = "1" ] && { [ "$orot" = "$srot" ] || [ "${warns:-0}" -ge 1 ]; }; then
+    ok_line N13 "旋转保持（源=${srot}deg 输出=${orot}deg vstreams=${vcnt} 警告=${warns}）"
   else
-    echo "src_rot=$srot out_rot=$orot warns=$warns" > "$WORK/check_N13.log"
+    echo "src_rot=$srot out_rot=$orot vstreams=$vcnt warns=$warns" > "$WORK/check_N13.log"
     fail_line N13 "旋转保持" "$WORK/check_N13.log"
   fi
 else
   fail_line N13 "旋转保持 run" "$WORK/run_N13.log"
+fi
+
+# N14 旋转画面方向（竖拍视频核心回归）：解码管道必须 -noautorotate 保持源
+# 编码方向。若缺失，ffmpeg 默认 autorotate 按 Display Matrix 物理转置每帧
+# （320x180 + rotate=90 → 帧变 180x320），字节数不变不报错，但按 probe 编码
+# 分辨率读帧 → 画面全部错乱。检查三点：
+#   ① 输出编码宽高与源同构（2x 超分 320x180 → 640x360，不竖向翻转）；
+#   ② 输出仍带 rotate=90（显示旋转经 metadata 保持）；
+#   ③ 画面左红右蓝保持（用 -noautorotate 解码首帧验证，错乱/转置即失败）。
+if run_up N14 "$SAMPLES/sample_orient_rot90.mp4" "$WORK/n14.mp4"; then
+  wh="$(ffprobe -v error -show_entries stream=width,height -print_format csv=p=0 "$WORK/n14.mp4" 2>/dev/null | head -1)"
+  vcnt="$(ffprobe -v error -select_streams v -show_entries stream=index -of csv=p=0 "$WORK/n14.mp4" 2>/dev/null | grep -c '[0-9]')"
+  orot="$(rot_of "$WORK/n14.mp4")"
+  ffmpeg -v error -noautorotate -i "$WORK/n14.mp4" -frames:v 1 \
+    -f rawvideo -pix_fmt rgb24 pipe:1 > "$WORK/n14.raw" 2>/dev/null
+  orient="$(python3 - "$WORK/n14.raw" <<'PYEOF'
+import sys
+data = open(sys.argv[1], 'rb').read()
+if len(data) != 640 * 360 * 3:
+    print(f'size-mismatch({len(data)})'); raise SystemExit
+w, h = 640, 360
+def mean(x0, x1):
+    n = rs = bs = 0
+    for y in range(0, h, 4):
+        for x in range(x0, x1, 4):
+            o = (y * w + x) * 3
+            rs += data[o]; bs += data[o + 2]; n += 1
+    return rs / n, bs / n
+lr, lb = mean(0, w // 2)
+rr, rb = mean(w // 2, w)
+verdict = 'ok' if (lr - rr > 60 and rb - lb > 60) else 'sideways-or-garbled'
+print(f'left(R={lr:.0f},B={lb:.0f}) right(R={rr:.0f},B={rb:.0f}) {verdict}')
+PYEOF
+)"
+  if [ "$wh" = "640,360" ] && [ "$orot" = "90" ] && [ "${vcnt:-0}" = "1" ] && echo "$orient" | grep -q ' ok$'; then
+    ok_line N14 "旋转画面方向未转置未错乱（$wh rot=$orot vstreams=$vcnt $orient）"
+  else
+    echo "wh=$wh rot=$orot vstreams=$vcnt orient=$orient" > "$WORK/check_N14.log"
+    fail_line N14 "旋转画面方向" "$WORK/check_N14.log"
+  fi
+else
+  fail_line N14 "旋转画面方向 run" "$WORK/run_N14.log"
 fi
 
 # ----------------------------------------------------------------- summary --

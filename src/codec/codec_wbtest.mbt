@@ -19,7 +19,25 @@ test "decode command never resamples: no -r, -vsync 0 kept (FR-01)" {
 }
 
 ///|
-/// 帧范围模式（FR-05）同样不得引入 `-r`，select 表达式与 vsync 直通保留。
+/// 旋转源（手机竖拍）的解码管道必须保持源编码方向：ffmpeg 默认 autorotate
+/// 会按 Display Matrix 把帧物理转置（如 320x180 + rotate=90 解码为 180x320），
+/// 字节数不变故不报错，但调用方按 probe 的编码分辨率读帧 → 每帧画面错乱。
+/// `-noautorotate` 强制帧保持编码方向；显示旋转由编码端按容器 metadata 写回
+/// （MP4 rotate= / MKV rotation=，本机 muxer 实测有效），输出与源同构。
+test "decode command disables autorotate so rotated frames keep encoded size (FR-01)" {
+  let cmd = @utf8.decode_lossy(
+    build_decode_command("in.mp4", -1.0, 0.0, -1, -1),
+  )
+  inspect(cmd.contains("-noautorotate"), content="true")
+  inspect(
+    cmd.contains("ffmpeg -v error -noautorotate -i 'in.mp4'"),
+    content="true",
+  )
+}
+
+///|
+/// 帧范围模式（FR-05）同样不得引入 `-r`，select 表达式与 vsync 直通保留，
+/// `-noautorotate` 在帧范围选择下同样必须存在。
 test "decode command frame range keeps passthrough (FR-05)" {
   let cmd = @utf8.decode_lossy(
     build_decode_command("in.mp4", -1.0, 0.0, 10, 29),
@@ -27,6 +45,7 @@ test "decode command frame range keeps passthrough (FR-05)" {
   inspect(cmd.contains(" -r "), content="false")
   inspect(cmd.contains("select='between(n\\,10\\,29)'"), content="true")
   inspect(cmd.contains("-vsync 0"), content="true")
+  inspect(cmd.contains("-noautorotate"), content="true")
 }
 
 ///|
@@ -82,4 +101,46 @@ test "seconds formatting avoids scientific notation (FR-04)" {
   inspect(codec_fmt_seconds(2.0), content="2")
   inspect(codec_fmt_seconds(1.5), content="1.5")
   inspect(codec_fmt_seconds(0.0333667), content="0.033367")
+}
+
+///|
+/// 旋转注入命令约束（FR-01）：实测 ffmpeg 4.2.x 的 muxer 仅在 `-c copy` 时
+/// 写 Display Matrix / ROTATION tag，重编码路径静默丢弃 -metadata
+/// rotate/rotation——竖拍视频播放时横向显示。注入命令必须：
+/// -c copy（muxer 写旋转的必要条件）、**显式逐流映射** `-map 0:v:0 -map 0:a?`
+/// （整文件 `-map 0` 全选会让 per-stream metadata 静默失效，旋转再次丢失；
+/// `?` 兼容纯视频输出）、faststart（MP4 二次封装不丢）与按容器的 metadata 键。
+test "rotation inject command: explicit stream map, copy, per-container key (FR-01)" {
+  let mp4 = @utf8.decode_lossy(
+    build_rotation_inject_command("out.mp4", "out.rotinj.mp4", 90),
+  )
+  inspect(mp4.contains("-map 0:v:0"), content="true")
+  inspect(mp4.contains("-map 0:a?"), content="true")
+  inspect(mp4.contains(" -map 0 "), content="false")
+  inspect(mp4.contains("-c copy"), content="true")
+  inspect(mp4.contains("-metadata:s:v:0 rotate=90"), content="true")
+  inspect(mp4.contains("-movflags +faststart"), content="true")
+  inspect(mp4.contains("'out.rotinj.mp4'"), content="true")
+  let mkv = @utf8.decode_lossy(
+    build_rotation_inject_command("out.mkv", "out.rotinj.mkv", 270),
+  )
+  inspect(mkv.contains("-metadata:s:v:0 rotation=270"), content="true")
+  inspect(mkv.contains("rotate=270"), content="false")
+}
+
+///|
+/// 注入临时文件保持容器扩展名（muxer 按扩展名选择）；未知容器原样返回，
+/// 且不会触发注入（rotation_meta_key 返回 ""）。
+test "rotation inject temp path and metadata key per container" {
+  inspect(rotation_tmp_path("a/b/out.mp4"), content="a/b/out.rotinj.mp4")
+  inspect(rotation_tmp_path("out.mov"), content="out.rotinj.mov")
+  inspect(rotation_tmp_path("out.mkv"), content="out.rotinj.mkv")
+  inspect(rotation_tmp_path("out.webm"), content="out.rotinj.webm")
+  inspect(rotation_tmp_path("out.avi"), content="out.avi")
+  inspect(rotation_meta_key("out.mp4"), content="rotate")
+  inspect(rotation_meta_key("out.mov"), content="rotate")
+  inspect(rotation_meta_key("out.m4v"), content="rotate")
+  inspect(rotation_meta_key("out.mkv"), content="rotation")
+  inspect(rotation_meta_key("out.webm"), content="rotation")
+  inspect(rotation_meta_key("out.avi"), content="")
 }
