@@ -373,7 +373,9 @@ fi
 #   ③ 画面左红右蓝保持（用 -noautorotate 解码首帧验证，错乱/转置即失败）。
 if run_up N14 "$SAMPLES/sample_orient_rot90.mp4" "$WORK/n14.mp4"; then
   srot="$(rot_of "$SAMPLES/sample_orient_rot90.mp4")"
-  wh="$(ffprobe -v error -show_entries stream=width,height -print_format csv=p=0 "$WORK/n14.mp4" 2>/dev/null | head -1)"
+  # 不用 csv=p=0：ffmpeg 6.x 对多字段 stream 查询会附带尾部逗号（"640,360,"），
+  # 导致 4.x 通过的字符串比较在 CI 失败。default+nk 逐行输出跨版本稳定，再拼回 W,H。
+  wh="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of default=nw=1:nk=1 "$WORK/n14.mp4" 2>/dev/null | paste -sd, -)"
   vcnt="$(ffprobe -v error -select_streams v -show_entries stream=index -of csv=p=0 "$WORK/n14.mp4" 2>/dev/null | grep -c '[0-9]')"
   orot="$(rot_of "$WORK/n14.mp4")"
   ffmpeg -v error -noautorotate -i "$WORK/n14.mp4" -frames:v 1 \
