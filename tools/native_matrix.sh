@@ -19,6 +19,7 @@
 #   N10 MKV 容器往返
 #   N11 显式 --codec h264 + HDR（明确警告 + 仅色彩标签，不崩溃）
 #   N12 显式 --codec h265 + SDR（编码器选择生效）
+#   N13 旋转保持（probe 检测 + 按容器写回 + 写后校验不静默丢失）
 #
 #   tools/native_matrix.sh            # 全部用例，样本缓存于 fixtures/native/
 #   tools/native_matrix.sh --regen    # 强制重建样本
@@ -159,6 +160,10 @@ if [ "$REGEN" = "1" ] || [ ! -s "$SAMPLES/sample_ntsc.mkv" ]; then
     && echo "[gen] $SAMPLES/sample_ntsc.mkv"
 fi
 
+ensure_sample sample_rot90.mp4 \
+  ffmpeg -v error -y -i "$SAMPLES/sample_ntsc.mp4" -c copy -metadata:s:v:0 rotate=90 \
+    "$SAMPLES/sample_rot90.mp4"
+
 # ------------------------------------------------------------------ cases --
 echo "case  request                         detail"
 echo "---------------------------------------------------------------------------"
@@ -255,6 +260,37 @@ if run_up N12 "$SAMPLES/sample_film.mp4" "$WORK/n12.mp4" --codec h265; then
   fi
 else
   fail_line N12 "显式 h265 + SDR run" "$WORK/run_N12.log"
+fi
+
+# N13 旋转保持：probe 检测源旋转并按容器写回；写后校验保证不静默丢失
+# （新版 ffmpeg：输出 rotation 与源一致；老版 muxer 不写 rotation 时必须
+# 出现明确的 [rotate] 警告行，二者其一即通过）。
+rot_of() { # <file> -> Display Matrix rotation（无则 0）
+  ffprobe -v error -print_format json -show_streams "$1" 2>/dev/null | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+st = d['streams'][0]
+r = 0
+for sd in st.get('side_data_list') or []:
+    if 'Display Matrix' in str(sd.get('side_data_type', '')):
+        r = int(float(sd.get('rotation', 0) or 0))
+if r == 0:
+    r = int(float((st.get('tags') or {}).get('ROTATION') or (st.get('tags') or {}).get('rotate') or 0))
+print(r)
+"
+}
+if run_up N13 "$SAMPLES/sample_rot90.mp4" "$WORK/n13.mp4"; then
+  srot="$(rot_of "$SAMPLES/sample_rot90.mp4")"
+  orot="$(rot_of "$WORK/n13.mp4")"
+  warns="$(grep -c '\[rotate\]' "$WORK/run_N13.log" 2>/dev/null || true)"
+  if [ "${srot:-0}" != "0" ] && { [ "$orot" = "$srot" ] || [ "${warns:-0}" -ge 1 ]; }; then
+    ok_line N13 "旋转保持（源=${srot}deg 输出=${orot}deg 警告=${warns}）"
+  else
+    echo "src_rot=$srot out_rot=$orot warns=$warns" > "$WORK/check_N13.log"
+    fail_line N13 "旋转保持" "$WORK/check_N13.log"
+  fi
+else
+  fail_line N13 "旋转保持 run" "$WORK/run_N13.log"
 fi
 
 # ----------------------------------------------------------------- summary --

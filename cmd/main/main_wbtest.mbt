@@ -1406,6 +1406,7 @@ fn hdr_probe_info(
   {
     width: 320, height: 180, fps: 30.0, fps_rational: "30/1",
     sample_aspect_ratio: "1:1",
+    rotation: 0,
     duration: 2.0, total_frames: 60,
     codec_name: "hevc", container: "mp4", audio_tracks: 0,
     is_hdr,

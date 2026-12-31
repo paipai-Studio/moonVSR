@@ -92,6 +92,10 @@ pub(all) struct VideoInfo {
   // 样本宽高比原始表示（"1:1"、"2:1"、"0:1"、"N/A"）。输出端按它写
   // setsar，保证非方形像素视频的显示宽高比不变。
   sample_aspect_ratio : String
+  // 显示旋转（度，0 = 无）：手机竖拍视频的 Display Matrix / rotate tag。
+  // 输出端按容器写回（MP4: rotate、MKV: rotation），否则竖拍视频超分后
+  // 会在播放器上横着显示。
+  rotation : Int32
   // FR-06: HDR detection (top-level, fast)
   is_hdr : Bool
   hdr_mode : String      // "sdr" | "hdr10" | "hlg" | "unknown"
@@ -379,6 +383,41 @@ pub fn probe_video(path : String) -> VideoInfo raise {
     (25.0, "25/1")
   }
   let sar_raw = safe_string(stream.get("sample_aspect_ratio"))
+  // Display rotation (FR-01): ffprobe reports the authoritative value in the
+  // stream-level Display Matrix side data (MP4 family); Matroska carries it
+  // as a ROTATION tag. Fall back to the tag when no matrix exists.
+  let mut rotation = 0
+  match stream.get("side_data_list") {
+    Some(Array(sds)) =>
+      for sd in sds {
+        match sd {
+          Object(s) =>
+            if safe_string(s.get("side_data_type")).contains("Display Matrix") {
+              let r = safe_double(s.get("rotation"))
+              if r != 0.0 {
+                rotation = r.to_int()
+              }
+            }
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  if rotation == 0 {
+    match stream.get("tags") {
+      Some(Object(tags)) => {
+        for key in ["ROTATION", "rotate"] {
+          if rotation == 0 {
+            let r = safe_double(tags.get(key))
+            if r != 0.0 {
+              rotation = r.to_int()
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
   let duration = safe_double(stream.get("duration"))
   let duration_fmt = safe_double(fmt.get("duration"))
   let dur_final = if duration > 0.0 { duration } else { duration_fmt }
@@ -432,6 +471,7 @@ pub fn probe_video(path : String) -> VideoInfo raise {
   {
     width, height, fps: fps_final, fps_rational: fps_rat_final,
     sample_aspect_ratio: sar_raw,
+    rotation,
     duration: dur_final, total_frames: nb_frames,
     codec_name, container, audio_tracks: audio_count,
     is_hdr: hdr_mode == "hdr10" || hdr_mode == "hlg",

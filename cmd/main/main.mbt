@@ -2394,7 +2394,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
   // --- FR-01/FR-02: probe input video ---
   let info = @codec.probe_video(input)
   log_info(
-    "input   : \{input} (\{info.width}x\{info.height}, fps=\{info.fps_rational}, codec=\{info.codec_name}, container=\{info.container}, sar=\{info.sample_aspect_ratio})",
+    "input   : \{input} (\{info.width}x\{info.height}, fps=\{info.fps_rational}, codec=\{info.codec_name}, container=\{info.container}, sar=\{info.sample_aspect_ratio}, rot=\{info.rotation})",
   )
   // FR-06 HDR warnings (do not silently downgrade).
   if info.is_hdr {
@@ -2585,6 +2585,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
             audio_start=audio_start,
             audio_duration=audio_duration,
             sar=info.sample_aspect_ratio,
+            rotation=info.rotation,
           )
         )
       } catch {
@@ -2732,6 +2733,27 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
       log_info(
         "done    : \{total} frames encoded (\{codec_label}, \{fps_out} fps, \{dst_w}x\{dst_h}, \{enc.quality.describe()}, \{enc.audio_describe()})",
       )
+      // FR-01 旋转保持（写后校验）：encoder 会把源旋转按容器写回
+      // （MP4: rotate、MKV: rotation），但老版 ffmpeg（< 4.3）的 muxer
+      // 不响应这两个 metadata 键（-display_rotation 需要 6.0+）。写后
+      // 探测输出，未保持时明确警告，杜绝竖拍视频静默变横向。
+      if info.rotation != 0 {
+        match flag_value(args, "--out") {
+          Some(vout_path) => {
+            let out_rot = try {
+              @codec.probe_video(vout_path).rotation
+            } catch {
+              _ => 0
+            }
+            if out_rot != info.rotation {
+              log_warn(
+                "[rotate] source display rotation \{info.rotation} deg was NOT carried into the output (this ffmpeg's muxer ignores rotate/rotation metadata; -display_rotation needs ffmpeg 6.0+); rotated sources may display sideways",
+              )
+            }
+          }
+          None => ()
+        }
+      }
     }
     None => {
       log_info("done    : \{final_frames} frames written to \{output_dir}")

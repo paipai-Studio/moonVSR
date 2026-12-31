@@ -230,7 +230,7 @@ tools/demo.sh 4
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ```
 
-CLI 原生路径（`run_upscale_video`）的内部流程与 bash 脚本等价：`ffprobe` 探测元信息（分辨率/**分数帧率 r_frame_rate 原串**/SAR/codec + **HDR 标签与静态 side data 扫描**：stream 级 color_transfer/primaries/color_matrix + 前 5 帧的 Mastering display / Content light level / Dolby Vision 标记）→ `ffmpeg -f rawvideo -pix_fmt rgba pipe:1` 解码管道（无 `-r`，逐帧原样交出，不重采样）→ MoonBit `VideoDecoder` 逐帧读取 → 复用 `Processor` 管线（三后端自动路由）→ `FfmpegEncoder` 流式喂帧编码，输出 `-r` 使用源分数帧率原串（如 `30000/1001`）、SAR 经 `setsar` 回写；HDR 源经 x265 时通过 `-x265-params` 透传 `master-display` / `max-cll` 并以 10-bit（Main10）重编码。默认 `--audio-track all` 时输入容器音轨以 `-c:a copy` 流复制回输出。bash 脚本保留作为能力等价的替代路径，两者输出逐像素一致。
+CLI 原生路径（`run_upscale_video`）的内部流程与 bash 脚本等价：`ffprobe` 探测元信息（分辨率/**分数帧率 r_frame_rate 原串**/SAR/**显示旋转**/codec + **HDR 标签与静态 side data 扫描**：stream 级 color_transfer/primaries/color_matrix + 前 5 帧的 Mastering display / Content light level / Dolby Vision 标记）→ `ffmpeg -f rawvideo -pix_fmt rgba pipe:1` 解码管道（无 `-r`，逐帧原样交出，不重采样）→ MoonBit `VideoDecoder` 逐帧读取 → 复用 `Processor` 管线（三后端自动路由）→ `FfmpegEncoder` 流式喂帧编码，输出 `-r` 使用源分数帧率原串（如 `30000/1001`）、SAR 经 `setsar` 回写（显式 `1:1` 也保留）、**显示旋转按容器写回**（MP4: `rotate`、MKV: `rotation`，写后校验，老版 ffmpeg muxer 不支持时输出明确警告而非静默丢失）；HDR 源经 x265 时通过 `-x265-params` 透传 `master-display` / `max-cll` 并以 10-bit（Main10）重编码。默认 `--audio-track all` 时输入容器音轨以 `-c:a copy` 流复制回输出。bash 脚本保留作为能力等价的替代路径，两者输出逐像素一致。
 
 ## 实测数据
 
@@ -324,6 +324,7 @@ tools/precision_matrix.sh         # FR-22 FP32/FP16/INT8 精度切换与输出�
 | N08/N09 | 帧范围 / 秒范围 | 帧数精确 + 透传音轨裁剪对齐 |
 | N10 | MKV 往返 | 容器无关的关键属性保持 |
 | N11/N12 | 显式 h264+HDR / h265+SDR | 明确警告不静默降级 / 编码器选择生效 |
+| N13 | 旋转源（rotate=90） | probe 检测 + 按容器写回 + 写后校验（老版 muxer 不写时必须有明确警告） |
 
 ```bash
 tools/native_matrix.sh            # 12 用例，样本缓存于 fixtures/native/

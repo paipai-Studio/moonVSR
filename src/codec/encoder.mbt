@@ -335,10 +335,13 @@ fn codec_fmt_seconds(v : Double) -> String {
 
 ///|
 /// True when `sar` is a well-formed ratio like "2:1" / "160:107" that can be
-/// forwarded to setsar verbatim. Unspecified ratios ("1:1"/"0:1"/"N/A") and
-/// anything containing non-ratio characters are rejected.
+/// True when `sar` is a well-formed ratio like "1:1" / "2:1" / "160:107" that
+/// can be forwarded to setsar verbatim. Unspecified ratios ("0:1"/"N/A") and
+/// anything containing non-ratio characters are rejected. "1:1" is a real
+/// explicit square-pixel mark from ffprobe and IS forwarded — skipping it
+/// would drop the source's explicit SAR tag from the output stream.
 fn codec_valid_sar(s : String) -> Bool {
-  if s == "" || s == "1:1" || s == "0:1" || s == "N/A" || s == "Unknown" {
+  if s == "" || s == "0:1" || s == "N/A" || s == "Unknown" {
     return false
   }
   let parts = s.split(":").to_array()
@@ -394,9 +397,14 @@ fn codec_parse_int_or(s : String, fallback : Int32) -> Int32 {
 /// `audio_start`/`audio_duration` (seconds) trim the passthrough input for
 /// range runs; negative/zero values mean "no trim".
 ///
-/// `sar` forwards the source sample aspect ratio ("2:1") as setsar so
-/// non-square-pixel sources keep their display aspect ratio; "1:1"/"0:1"/
-/// "N/A"/"" means square pixels and is skipped.
+/// `sar` forwards the source sample aspect ratio ("2:1" / explicit "1:1") as
+/// setsar so the output stream keeps the source's SAR tag verbatim;
+/// "0:1"/"N/A"/"" means unspecified and is skipped.
+///
+/// `rotation` forwards the source display rotation (degrees, 0 = none) so a
+/// rotated source (e.g. a portrait phone recording) keeps its orientation in
+/// the output container: MP4/MOV re-emit `rotate`, MKV/WebM re-emit
+/// `rotation` (the key each muxer understands); other containers skip it.
 ///
 /// `extra_args` are appended verbatim before the output filename (FR-06 HDR
 /// metadata: color tags + -x265-params master-display/max-cll).
@@ -414,6 +422,7 @@ pub fn FfmpegEncoder::start(
   audio_start~ : Double = -1.0,
   audio_duration~ : Double = 0.0,
   sar~ : String = "",
+  rotation~ : Int32 = 0,
 ) -> FfmpegEncoder raise {
   if width < 1 || height < 1 {
     raise Failure::Failure("video dimensions must be positive")
@@ -479,8 +488,21 @@ pub fn FfmpegEncoder::start(
   } else {
     ""
   }
+  // FR-01 rotation passthrough: each muxer understands its own metadata key
+  // (MP4/MOV: rotate; Matroska/WebM: rotation). Unknown containers skip it.
+  let rotation_flag = if rotation != 0 {
+    if output.has_suffix(".mp4") || output.has_suffix(".mov") || output.has_suffix(".m4v") {
+      " -metadata:s:v:0 rotate=\{rotation}"
+    } else if output.has_suffix(".mkv") || output.has_suffix(".webm") {
+      " -metadata:s:v:0 rotation=\{rotation}"
+    } else {
+      ""
+    }
+  } else {
+    ""
+  }
   let cmd =
-    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input}\{audio_passthrough} -map 0:v:0\{map_video}\{sar_flag} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{extra_args}\{movflags} \{shell_quote(output)}"
+    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input}\{audio_passthrough} -map 0:v:0\{map_video}\{sar_flag}\{rotation_flag} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{extra_args}\{movflags} \{shell_quote(output)}"
   let cmd_bytes = @utf8.encode(cmd)
   let handle = vsr_ffmpeg_open(cmd_bytes, cmd_bytes.length())
   if handle == 0L {

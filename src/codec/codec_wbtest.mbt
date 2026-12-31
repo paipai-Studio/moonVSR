@@ -60,11 +60,12 @@ test "fractional fps validation rejects invalid values (FR-01)" {
 }
 
 ///|
-/// SAR 校验：真实比例放行，未指定/畸形值一律按方形像素处理（不写 setsar）。
+/// SAR 校验：真实比例（含显式方形标记 1:1）放行，未指定/畸形值按未指定
+/// 处理（不写 setsar）。显式 1:1 必须透传，否则输出流会丢失源的显式 SAR。
 test "sar validation accepts ratios and rejects unspecified (FR-01)" {
   inspect(codec_valid_sar("9:8"), content="true")
+  inspect(codec_valid_sar("1:1"), content="true")
   inspect(codec_valid_sar("160:107"), content="true")
-  inspect(codec_valid_sar("1:1"), content="false")
   inspect(codec_valid_sar("0:1"), content="false")
   inspect(codec_valid_sar("N/A"), content="false")
   inspect(codec_valid_sar(""), content="false")
