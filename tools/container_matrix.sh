@@ -149,7 +149,10 @@ run_case() {
     up_txt="FAIL"; ver_txt="-"
   fi
 
-  if [ "$dec_txt" = "ok" ] && [ "$up_txt" = "ok" ] && { [ "$ver_txt" = "PASS" ] || [ "$ver_txt" = "WARN" ]; }; then
+  # decode=warn is sample-level timestamp noise (e.g. 30fps into Matroska's
+  # 1ms timebase on older ffmpeg) — it must not fail the pipeline case; only
+  # a hard decode failure does.
+  if [ "$dec_txt" != "FAIL" ] && [ "$up_txt" = "ok" ] && { [ "$ver_txt" = "PASS" ] || [ "$ver_txt" = "WARN" ]; }; then
     PASSED=$((PASSED + 1))
   else
     FAILED=$((FAILED + 1)); FAIL_LIST+=("$name:decode=$dec_txt,upscale=$up_txt,verify=$ver_txt")

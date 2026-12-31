@@ -79,11 +79,18 @@ pub struct VideoInfo {
   width : Int32
   height : Int32
   fps : Double
+  // 分数帧率的原始 ffprobe 表示（"30000/1001"、"30/1"）。输出的 -r 必须用
+  // 这个字符串而不是 Double：整数化（29.97 -> 29）或十进制化都会改变有效
+  // 分数帧率，导致时长漂移与帧率校验失败（FR-01 关键属性保持）。
+  fps_rational : String
   duration : Double
   total_frames : Int32
   codec_name : String
   container : String
   audio_tracks : Int32
+  // 样本宽高比原始表示（"1:1"、"2:1"、"0:1"、"N/A"）。输出端按它写
+  // setsar，保证非方形像素视频的显示宽高比不变。
+  sample_aspect_ratio : String
   // FR-06: HDR detection (top-level, fast)
   is_hdr : Bool
   hdr_mode : String      // "sdr" | "hdr10" | "hlg" | "unknown"
@@ -356,9 +363,21 @@ pub fn probe_video(path : String) -> VideoInfo raise {
   }
   let width = safe_double(stream.get("width")).to_int()
   let height = safe_double(stream.get("height")).to_int()
-  let fps = safe_double(stream.get("r_frame_rate"))
-  let avg_fps = safe_double(stream.get("avg_frame_rate"))
-  let fps_final = if fps > 0.0 { fps } else if avg_fps > 0.0 { avg_fps } else { 25.0 }
+  // 帧率保持（FR-01）：优先 r_frame_rate 的原始分数表示（"30000/1001"），
+  // 损坏头（"0/0"）时回退 avg_frame_rate，两者都无效回退 25/1。Double 只用于
+  // 时长/帧数估算，编码端 -r 始终使用分数字符串，避免 29.97 -> 29 这类截断。
+  let rat_r = safe_string(stream.get("r_frame_rate"))
+  let rat_avg = safe_string(stream.get("avg_frame_rate"))
+  let fps_r = safe_double(stream.get("r_frame_rate"))
+  let fps_avg = safe_double(stream.get("avg_frame_rate"))
+  let (fps_final, fps_rat_final) = if fps_r > 0.0 {
+    (fps_r, rat_r)
+  } else if fps_avg > 0.0 {
+    (fps_avg, rat_avg)
+  } else {
+    (25.0, "25/1")
+  }
+  let sar_raw = safe_string(stream.get("sample_aspect_ratio"))
   let duration = safe_double(stream.get("duration"))
   let duration_fmt = safe_double(fmt.get("duration"))
   let dur_final = if duration > 0.0 { duration } else { duration_fmt }
@@ -410,7 +429,8 @@ pub fn probe_video(path : String) -> VideoInfo raise {
   // One-shot construction of the final VideoInfo — no ref_copy, no field
   // mutation, just a fresh record literal.
   {
-    width, height, fps: fps_final,
+    width, height, fps: fps_final, fps_rational: fps_rat_final,
+    sample_aspect_ratio: sar_raw,
     duration: dur_final, total_frames: nb_frames,
     codec_name, container, audio_tracks: audio_count,
     is_hdr: hdr_mode == "hdr10" || hdr_mode == "hlg",
@@ -429,13 +449,13 @@ pub fn probe_video(path : String) -> VideoInfo raise {
 
 ///|
 /// Builds an ffmpeg decode command that emits raw RGB24 to stdout.
-/// `fps` overrides the native stream rate (used to match up with the output
-/// pipeline). Returns the popen-ready command as a UTF-8-encoded byte blob.
+/// No `-r` here on purpose: the decoder must hand back every source frame
+/// exactly once in source order — an output-side `-r` would resample the
+/// stream (dup/drop frames) and change the effective frame rate. The output
+/// fps is decided entirely by the encoder side (fractional `-r num/den`).
+/// Returns the popen-ready command as a UTF-8-encoded byte blob.
 pub fn build_decode_command(
   input : String,
-  width : Int32,
-  height : Int32,
-  fps : Double,
   start_seconds : Double,
   end_seconds : Double,
   start_frame : Int32,
@@ -457,14 +477,16 @@ pub fn build_decode_command(
       range_args = range_args + " -to " + end_seconds.to_string()
     }
   }
-  let fps_s = fps.to_string()
-  // Input path single-quoted; -an drops audio (we handle audio separately if
-  // needed via a second ffmpeg pass). pipe:1 = stdout. Output is RGBA8 so
-  // callers can hand the bytes straight to Image::from_rgba_bytes without a
-  // second colour-space conversion.
+  // Input path single-quoted; -an drops audio (audio round-trips through the
+  // encoder's passthrough input instead of the raw frame pipe). pipe:1 =
+  // stdout. -vsync 0 hands every decoded frame through untouched — without it
+  // the default auto sync drops frames whose PTS collide (e.g. Matroska
+  // round-trips where the tail block timestamps collide with the previous
+  // frame). Output is RGBA8 so callers can hand the bytes straight to
+  // Image::from_rgba_bytes without a second colour-space conversion.
   let cmd =
     "ffmpeg -v error -i '" + input + "' -an" + range_args +
-    " -f rawvideo -pix_fmt rgba -r " + fps_s + " pipe:1"
+    " -f rawvideo -pix_fmt rgba -vsync 0 pipe:1"
   @utf8.encode(cmd)
 }
 
@@ -483,7 +505,6 @@ pub fn VideoDecoder::open(
   input : String,
   width : Int32,
   height : Int32,
-  fps : Double,
   start_seconds~ : Double = -1.0,
   end_seconds~ : Double = 0.0,
   start_frame~ : Int32 = -1,
@@ -495,7 +516,7 @@ pub fn VideoDecoder::open(
     )
   }
   let cmd = build_decode_command(
-    input, width, height, fps,
+    input,
     start_seconds, end_seconds, start_frame, end_frame,
   )
   let handle = vsr_decode_open(cmd, cmd.length())

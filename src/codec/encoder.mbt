@@ -225,7 +225,9 @@ pub struct VideoQuality {
 
 ///|
 /// Builds the quality options from CLI flag values; unknown pixel formats
-/// are rejected against a whitelist of widely-decodable 8-bit formats.
+/// are rejected against a whitelist of widely-decodable formats. 8-bit
+/// yuv420p/yuv422p/yuv444p cover the sequence paths; yuv420p10le is allowed
+/// for HDR passthrough re-encodes (FR-06, x265 Main10).
 pub fn VideoQuality::from_flags(
   crf : String?,
   bitrate : String?,
@@ -234,10 +236,10 @@ pub fn VideoQuality::from_flags(
   let pix = match pix_fmt {
     Some(v) =>
       match v {
-        "yuv420p" | "yuv422p" | "yuv444p" => v
+        "yuv420p" | "yuv422p" | "yuv444p" | "yuv420p10le" => v
         other =>
           raise Failure::Failure(
-            "unknown pixel format: \{other} (available: yuv420p, yuv422p, yuv444p)",
+            "unknown pixel format: \{other} (available: yuv420p, yuv422p, yuv444p, yuv420p10le)",
           )
       }
     None => "yuv420p"
@@ -268,37 +270,155 @@ pub struct FfmpegEncoder {
   codec : Codec
   quality : VideoQuality
   audio : String
+  // FR-04 passthrough: source container the audio tracks are copied from
+  // (empty = no passthrough input) and the track selection ("all"/"0,2").
+  audio_from : String
+  audio_selection : String
+}
+
+///|
+/// Validates a fractional fps string ("30000/1001" or plain "24") and
+/// returns its Double value. Fractional representations must reach ffmpeg
+/// verbatim — "30000/1001" stays a 1001-based timebase, "29.97" or 29 would
+/// change the effective frame rate (FR-01 key-attribute preservation).
+fn codec_validate_fps(s : String, what : String) -> Double raise {
+  let parts = s.split("/").to_array()
+  if parts.length() == 0 || parts.length() > 2 {
+    raise Failure::Failure("invalid \{what}: \{s}")
+  }
+  let num = codec_parse_int(parts[0].to_owned(), what)
+  let den = if parts.length() == 2 {
+    codec_parse_int(parts[1].to_owned(), what)
+  } else {
+    1
+  }
+  if den == 0 {
+    raise Failure::Failure("invalid \{what}: \{s} (zero denominator)")
+  }
+  let v = num.to_double() / den.to_double()
+  if v < 1.0 || v > 240.0 {
+    raise Failure::Failure(
+      "\{what} must be within 1..240 (\{s} = \{v})",
+    )
+  }
+  v
+}
+
+///|
+/// Double seconds -> ffmpeg-friendly text ("2" or "0.067"). Avoids
+/// scientific-notation output for small values.
+fn codec_fmt_seconds(v : Double) -> String {
+  if v <= 0.0 {
+    return "0"
+  }
+  let whole = v.to_int()
+  if whole.to_double() == v {
+    return whole.to_string()
+  }
+  let scaled = (v * 1000000.0 + 0.5).to_int()
+  let s = (scaled.to_double() / 1000000.0).to_string()
+  // Trim trailing zeros from the fixed 6-decimal representation.
+  let chars = s.to_array()
+  let mut n = chars.length()
+  while n > 0 && chars[n - 1] == '0' {
+    n = n - 1
+  }
+  if n > 0 && chars[n - 1] == '.' {
+    n = n - 1
+  }
+  let mut out = ""
+  for i in 0..<n {
+    out = out + chars[i].to_string()
+  }
+  out
+}
+
+///|
+/// True when `sar` is a well-formed ratio like "2:1" / "160:107" that can be
+/// forwarded to setsar verbatim. Unspecified ratios ("1:1"/"0:1"/"N/A") and
+/// anything containing non-ratio characters are rejected.
+fn codec_valid_sar(s : String) -> Bool {
+  if s == "" || s == "1:1" || s == "0:1" || s == "N/A" || s == "Unknown" {
+    return false
+  }
+  let parts = s.split(":").to_array()
+  if parts.length() != 2 {
+    return false
+  }
+  for p in [parts[0].to_owned(), parts[1].to_owned()] {
+    if codec_parse_int_or(p, -1) < 0 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Lenient integer parse returning `fallback` instead of raising (used by
+/// the SAR shape check).
+fn codec_parse_int_or(s : String, fallback : Int32) -> Int32 {
+  let n = s.length()
+  if n == 0 {
+    return fallback
+  }
+  let mut value = 0
+  for i in 0..<n {
+    let c = s.unsafe_get(i).to_int()
+    if c < 48 || c > 57 {
+      return fallback
+    }
+    value = value * 10 + (c - 48)
+    if value > 1000000 {
+      return fallback
+    }
+  }
+  value
 }
 
 ///|
 /// Starts ffmpeg with a rawvideo rgb24 reader on stdin and the requested
 /// codec/container on the output path. The container follows the extension
 /// (.mp4 gets +faststart so players can start playback before the file is
-/// fully downloaded); yuv420p keeps the pixel format widely decodable.
+/// fully downloaded); the pixel format comes from `quality`.
 ///
-/// FR-32: when `audio` names an existing media file it is added as a second
+/// `fps` is the fractional frame-rate string (e.g. "30000/1001"); it is used
+/// verbatim on both the rawvideo input and the encoded output so the output
+/// keeps the source's effective frame rate (FR-01).
+///
+/// FR-04: when `audio` names an existing media file it is added as a second
 /// input and muxed into the output as AAC; `-shortest` clips both streams to
-/// the shorter one so audio and video stay in sync. Without audio (empty
-/// string) the output is video-only.
+/// the shorter one so audio and video stay in sync. Otherwise, when
+/// `audio_from` names a source container and `audio_selection` != "none",
+/// that container's audio tracks are stream-copied (-c:a copy) into the
+/// output — "all" keeps every track, "0,2" picks indices in order.
+/// `audio_start`/`audio_duration` (seconds) trim the passthrough input for
+/// range runs; negative/zero values mean "no trim".
+///
+/// `sar` forwards the source sample aspect ratio ("2:1") as setsar so
+/// non-square-pixel sources keep their display aspect ratio; "1:1"/"0:1"/
+/// "N/A"/"" means square pixels and is skipped.
+///
+/// `extra_args` are appended verbatim before the output filename (FR-06 HDR
+/// metadata: color tags + -x265-params master-display/max-cll).
 pub fn FfmpegEncoder::start(
   output : String,
   codec : Codec,
-  fps : Int32,
+  fps : String,
   width : Int32,
   height : Int32,
   quality : VideoQuality,
   audio~ : String = "",
-  // FR-06: extra ffmpeg arguments appended before the output filename.
-  // Used for HDR10 static metadata (-master-display / -max-cll / color tags)
-  // when the source carries HDR side data that should round-trip into the re-encode.
   extra_args~ : String = "",
+  audio_from~ : String = "",
+  audio_selection~ : String = "all",
+  audio_start~ : Double = -1.0,
+  audio_duration~ : Double = 0.0,
+  sar~ : String = "",
 ) -> FfmpegEncoder raise {
   if width < 1 || height < 1 {
     raise Failure::Failure("video dimensions must be positive")
   }
-  if fps < 1 || fps > 240 {
-    raise Failure::Failure("fps must be within 1..240")
-  }
+  let _ = codec_validate_fps(fps, "fps")
   if !FfmpegEncoder::available() {
     raise Failure::Failure(
       "ffmpeg was not found on PATH; it is required for MP4/MKV output (FR-30)",
@@ -318,14 +438,55 @@ pub fn FfmpegEncoder::start(
   } else {
     ""
   }
+  // FR-04 passthrough: copy the source container's audio tracks verbatim
+  // (-c:a copy keeps codec/samples/channels/packets/language intact). -ss/-t
+  // before the second input trim it to the processed video range.
+  let audio_passthrough = if audio == "" && audio_from != "" &&
+    audio_selection != "none" {
+    let trim = if audio_start >= 0.0 && audio_duration > 0.0 {
+      " -ss " + codec_fmt_seconds(audio_start) +
+      " -t " + codec_fmt_seconds(audio_duration)
+    } else {
+      ""
+    }
+    let maps = if audio_selection == "all" || audio_selection == "" {
+      " -map 1:a?"
+    } else {
+      let mut m = ""
+      for pick in audio_selection.split(",") {
+        let idx = codec_parse_int_or(pick.to_owned(), -1)
+        if idx < 0 {
+          raise Failure::Failure(
+            "invalid audio selection: \{audio_selection} (expected all|none|0,1,2)",
+          )
+        }
+        m = m + " -map 1:a:\{idx}"
+      }
+      m
+    }
+    "\{trim} -i " + shell_quote(audio_from) + maps + " -c:a copy"
+  } else {
+    ""
+  }
+  // Explicit stream mapping so the second input (audio source) can never
+  // leak a second video stream into the output.
+  let map_video = if audio_passthrough != "" { " -map 0:v:0" } else { "" }
+  // FR-01: carry the source sample aspect ratio into the output. setsar takes
+  // "num/den" — ffprobe emits "num:den", and a raw colon would be eaten as the
+  // filter-arg separator (e.g. setsar=9:8 -> sar=9, max=8).
+  let sar_flag = if codec_valid_sar(sar) {
+    " -vf setsar=" + sar.replace_all(old=":", new="/")
+  } else {
+    ""
+  }
   let cmd =
-    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{extra_args}\{movflags} \{shell_quote(output)}"
+    "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s \{width}x\{height} -r \{fps} -i pipe:0\{audio_input}\{audio_passthrough} -map 0:v:0\{map_video}\{sar_flag} -c:v \{codec.ffmpeg_encoder()} -pix_fmt \{quality.pix_fmt}\{rate_flags}\{extra_args}\{movflags} \{shell_quote(output)}"
   let cmd_bytes = @utf8.encode(cmd)
   let handle = vsr_ffmpeg_open(cmd_bytes, cmd_bytes.length())
   if handle == 0L {
     raise Failure::Failure("failed to start ffmpeg: " + codec_error_string())
   }
-  { handle, width, height, frames: Ref(0), output, codec, quality, audio }
+  { handle, width, height, frames: Ref(0), output, codec, quality, audio, audio_from, audio_selection }
 }
 
 ///|
@@ -371,11 +532,14 @@ pub fn FfmpegEncoder::finish(self : FfmpegEncoder) -> Int32 raise {
 }
 
 ///|
-/// FR-32: "audio aac" when an audio track was muxed in, "no audio" when the
-/// output is video-only.
+/// FR-32/FR-04: "audio aac" when an external audio file was muxed in,
+/// "audio copy(...)" when source tracks were stream-copied, "no audio" when
+/// the output is video-only.
 pub fn FfmpegEncoder::audio_describe(self : FfmpegEncoder) -> String {
   if self.audio != "" {
     "audio aac"
+  } else if self.audio_from != "" && self.audio_selection != "none" {
+    "audio copy(\{self.audio_selection})"
   } else {
     "no audio"
   }

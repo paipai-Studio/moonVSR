@@ -16,9 +16,10 @@ fn usage() -> String {
     #|          preserved (only the base layer + color tags).
     #|          range selectors (FR-05): [--start N] [--end N] in seconds, OR
     #|          [--start-frame N] [--end-frame N] frame-indices inclusive
-    #|          audio (FR-04): [--audio-track all|none|0,1,2] (default all);
-    #|          [--audio <file>] muxes an external audio file as a second input
-    #|          (AAC re-encode, same as the sequence path)
+    #|          audio (FR-04): [--audio-track all|none|0,1,2] (default all)
+    #|          keeps the input's own audio tracks via stream copy (-c:a copy);
+    #|          "none" drops them; [--audio <file>] muxes an external audio
+    #|          file as a second input (AAC re-encode, sequence path)
     #|  upscale --in-raw <frames> --raw-format <fmt> --width W --height H --out-dir <dir>
     #|          <fmt>: rgb24|bgr24|rgba|bgra|yuv420p|yuv422p|yuv444p|nv12
     #|          [--color-matrix bt601|bt709] [--color-range limited|full] [--limit N]
@@ -1305,7 +1306,7 @@ fn run_upscale_raw(args : Array[String]) -> Unit raise {
               let e = @codec.FfmpegEncoder::start(
                 v,
                 @codec.Codec::parse(codec_flag),
-                video_fps,
+                video_fps.to_string(),
                 outputs[oi].width,
                 outputs[oi].height,
                 quality,
@@ -1816,7 +1817,7 @@ fn run_upscale_dir(args : Array[String]) -> Unit raise {
               let e = @codec.FfmpegEncoder::start(
                 v,
                 @codec.Codec::parse(codec_flag),
-                video_fps,
+                video_fps.to_string(),
                 result.width,
                 result.height,
                 quality,
@@ -2285,10 +2286,36 @@ fn run_models(args : Array[String]) -> Unit raise {
 }
 
 ///|
+/// Normalized CIE xy (0..1, ffprobe "num/50000") -> x265 master-display
+/// integer domain (0..50000). Values already in the integer domain pass
+/// through unchanged (defensive against probes that emit plain numbers).
+fn hdr_xy(v : Double) -> Int32 {
+  if v > 2.0 {
+    v.to_int()
+  } else {
+    (v * 50000.0 + 0.5).to_int()
+  }
+}
+
+///|
+/// Luminance nit (ffprobe "max_luminance=10000000/10000" -> 1000.0) ->
+/// x265 L() domain = nit * 10000. Values already >= 1e5 are assumed to be
+/// raw L-domain integers and pass through unchanged.
+fn hdr_lum(v : Double) -> Int32 {
+  if v > 100000.0 {
+    v.to_int()
+  } else {
+    (v * 10000.0 + 0.5).to_int()
+  }
+}
+
+///|
 /// FR-06: builds the ffmpeg argument string that carries HDR static metadata
-/// through the re-encode. Returns "" for SDR inputs. x265 can absorb the
-/// full set (mastering display + content light level + color tags); x264
-/// only supports the color-tag subset.
+/// through the re-encode. Returns "" for SDR inputs. Both codecs always get
+/// the color-tag subset (-color_primaries/-color_trc/-colorspace); x265
+/// additionally carries mastering display + content light level via
+/// `-x265-params master-display=...:max-cll=...` — these are x265 *option
+/// keys*, not ffmpeg CLI options, and must never be emitted as bare flags.
 fn build_hdr_encode_args(info : @codec.VideoInfo, codec_flag : String) -> String {
   if !info.is_hdr {
     return ""
@@ -2305,18 +2332,22 @@ fn build_hdr_encode_args(info : @codec.VideoInfo, codec_flag : String) -> String
   }
   let is_x265 = codec_flag == "h265" || codec_flag == "hevc"
   if is_x265 {
-    if info.has_mastering_display {
-      out = out +
-        " -master-display \"G(\{info.mastering_display_x_g.to_string()},\{info.mastering_display_y_g.to_string()})" +
-        "B(\{info.mastering_display_x_b.to_string()},\{info.mastering_display_y_b.to_string()})" +
-        "R(\{info.mastering_display_x_r.to_string()},\{info.mastering_display_y_r.to_string()})" +
-        "WP(\{info.mastering_display_wx.to_string()},\{info.mastering_display_wy.to_string()})" +
-        "L(\{info.mastering_display_max_lum.to_string()},\{info.mastering_display_min_lum.to_string()})\""
-    }
+    // repeat-headers keeps the stream independently decodable; mastering
+    // display / CLL are prepended so the params string reads naturally.
+    let mut params = "repeat-headers=1"
     if info.has_content_light_level {
-      out = out +
-        " -max-cll \"\{info.content_light_max.to_string()},\{info.content_light_avg.to_string()}\""
+      params = "max-cll=\{info.content_light_max},\{info.content_light_avg}:" + params
     }
+    if info.has_mastering_display {
+      params =
+        "master-display=G(\{hdr_xy(info.mastering_display_x_g)},\{hdr_xy(info.mastering_display_y_g)})" +
+        "B(\{hdr_xy(info.mastering_display_x_b)},\{hdr_xy(info.mastering_display_y_b)})" +
+        "R(\{hdr_xy(info.mastering_display_x_r)},\{hdr_xy(info.mastering_display_y_r)})" +
+        "WP(\{hdr_xy(info.mastering_display_wx)},\{hdr_xy(info.mastering_display_wy)})" +
+        "L(\{hdr_lum(info.mastering_display_max_lum)},\{hdr_lum(info.mastering_display_min_lum)}):" +
+        params
+    }
+    out = out + " -x265-params '" + params + "'"
   }
   out
 }
@@ -2363,7 +2394,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
   // --- FR-01/FR-02: probe input video ---
   let info = @codec.probe_video(input)
   log_info(
-    "input   : \{input} (\{info.width}x\{info.height}, fps=\{info.fps.to_string()}, codec=\{info.codec_name}, container=\{info.container})",
+    "input   : \{input} (\{info.width}x\{info.height}, fps=\{info.fps_rational}, codec=\{info.codec_name}, container=\{info.container}, sar=\{info.sample_aspect_ratio})",
   )
   // FR-06 HDR warnings (do not silently downgrade).
   if info.is_hdr {
@@ -2399,16 +2430,18 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
       "--end-frame must be strictly greater than --start-frame (got \{cfg.start_frame}..\{cfg.end_frame})",
     )
   }
-  let fps_i = info.fps.to_int()
-  let fps_out = if fps_i <= 0 { 25 } else { fps_i }
+  let fps_value = info.fps
+  // FR-01 帧率保持：输出 -r 使用源的分数字符串（"30000/1001"）。整数截断
+  // （29.97 -> 29）或十进制化都会改变有效分数帧率，导致时长漂移。
+  let fps_out = if info.fps_rational != "" { info.fps_rational } else { "25/1" }
   // --- estimate total frames for progress % ---
   // nb_frames is stream-level and may be missing (Matroska/WebM); fall back
   // to format.duration * fps, clamped to what we actually expect to process
   // after range selectors. Unknown → -1 means percentage shows "--".
   let src_total = if info.total_frames > 0 {
     info.total_frames
-  } else if info.duration > 0.0 && fps_out > 0 {
-    (info.duration * fps_out.to_double()).to_int()
+  } else if info.duration > 0.0 && fps_value > 0.0 {
+    (info.duration * fps_value).to_int()
   } else {
     0
   }
@@ -2429,7 +2462,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
   // --- open decoder ---
   let decoder = try {
     @codec.VideoDecoder::open(
-      input, info.width, info.height, info.fps,
+      input, info.width, info.height,
       start_seconds=cfg.start_seconds, end_seconds=cfg.end_seconds,
       start_frame=cfg.start_frame, end_frame=cfg.end_frame,
     )
@@ -2446,15 +2479,57 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
   )
   log_info("batch   : " + processor.batch_status(options, cfg.batch))
   let quiet = has_flag(args, "--quiet") || !info_enabled()
+  // FR-06 codec selection: HDR static metadata (mastering display / light
+  // level) needs x265 — x264 only writes the color-tag subset. HDR input with
+  // no explicit --codec defaults to h265; an explicit h264 is honoured with a
+  // warning instead of silently dropping the metadata.
   let codec_flag = match flag_value(args, "--codec") {
-    Some(v) => v
-    None => "h264"
+    Some(v) => {
+      if info.is_hdr && (v == "h264") {
+        log_warn(
+          "[hdr] --codec h264 keeps color tags only (mastering display / light level need --codec h265)",
+        )
+      }
+      v
+    }
+    None =>
+      if info.is_hdr {
+        log_info("[hdr] defaulting to h265 (HDR static metadata passthrough)")
+        "h265"
+      } else {
+        "h264"
+      }
+  }
+  // FR-04/FR-05: passthrough audio tracks are trimmed to the processed range
+  // (same math as the bash pipeline: frame ranges map via the fractional fps,
+  // time ranges pass through verbatim). No range = full-length passthrough.
+  let mut audio_start = -1.0
+  let mut audio_duration = 0.0
+  if cfg.start_frame >= 0 && cfg.end_frame > cfg.start_frame {
+    let sf = cfg.start_frame.to_double()
+    let count = (cfg.end_frame - cfg.start_frame + 1).to_double()
+    audio_start = sf / fps_value
+    audio_duration = count / fps_value
+  } else if cfg.start_seconds >= 0.0 || cfg.end_seconds > 0.0 {
+    audio_start = if cfg.start_seconds > 0.0 { cfg.start_seconds } else { 0.0 }
+    if cfg.end_seconds > 0.0 {
+      let dur = cfg.end_seconds - audio_start
+      if dur <= 0.0 {
+        audio_start = -1.0
+        audio_duration = 0.0
+      } else {
+        audio_duration = dur
+      }
+    }
   }
   let mut encoder : @codec.FfmpegEncoder? = None
   match video_out {
     Some(vout) => {
-      // FR-04 audio handling: when --audio is given on video output, that file
-      // is muxed as a second input (AAC re-encode, same as the sequence path).
+      // FR-04 audio handling: --audio muxes an external file as a second
+      // input (AAC re-encode). Without it, --audio-track (default "all")
+      // stream-copies the input video's own audio tracks into the output
+      // (-c:a copy keeps codec/samples/language/packets untouched), so a
+      // plain upscale round-trips container audio instead of dropping it.
       let audio_path = match flag_value(args, "--audio") {
         Some(v) => {
           if !@fs.path_exists(v) {
@@ -2463,19 +2538,33 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
           log_info("audio   : \{v} (muxed, AAC re-encode, -shortest)")
           v
         }
-        None =>
-          match cfg.audio_track {
-            "none" => {
-              log_info("audio   : dropped (--audio-track none)")
-              ""
-            }
-            _ => "" // no audio file = no second input (decoder output is already -an)
-          }
+        None => ""
+      }
+      let audio_from = if audio_path == "" && cfg.audio_track != "none" {
+        input
+      } else {
+        ""
+      }
+      if audio_path == "" && audio_from != "" {
+        log_info("audio   : passthrough from input (track=\{cfg.audio_track}, stream copy)")
+      }
+      if audio_path == "" && cfg.audio_track == "none" {
+        log_info("audio   : dropped (--audio-track none)")
+      }
+      // FR-06: HDR + h265 re-encode outputs 10-bit (Main10) unless the user
+      // pinned --pix-fmt explicitly; SDR keeps yuv420p as before.
+      let pix_flag = flag_value(args, "--pix-fmt")
+      let pix_eff = if info.is_hdr &&
+        (codec_flag == "h265" || codec_flag == "hevc") &&
+        pix_flag is None {
+        Some("yuv420p10le")
+      } else {
+        pix_flag
       }
       let quality = @codec.VideoQuality::from_flags(
         flag_value(args, "--crf"),
         flag_value(args, "--bitrate"),
-        flag_value(args, "--pix-fmt"),
+        pix_eff,
       )
       // FR-06: compose HDR metadata passthrough flags if the source carries
       // HDR static side data. x265 supports -master-display / -max-cll /
@@ -2491,6 +2580,11 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
             fps_out, dst_w, dst_h, quality,
             audio=audio_path,
             extra_args=hdr_extra_args,
+            audio_from=audio_from,
+            audio_selection=cfg.audio_track,
+            audio_start=audio_start,
+            audio_duration=audio_duration,
+            sar=info.sample_aspect_ratio,
           )
         )
       } catch {
@@ -2649,7 +2743,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
     let expect_w = dst_w
     let expect_h = dst_h
     let vmaf_score = match vmaf_run {
-      Some(vr) => vr.finish(expect_w, expect_h, fps_out)
+      Some(vr) => vr.finish(expect_w, expect_h, (fps_value + 0.5).to_int())
       None => None
     }
     let vmaf_backend = match vmaf_run {
@@ -2694,7 +2788,7 @@ fn run_upscale_video(args : Array[String]) -> Unit raise {
     let report = QualityReport::{
       cfg,
       codec: codec_label,
-      video_fps: fps_out,
+      video_fps: (fps_value + 0.5).to_int(),
       is_video: video_out is Some(_),
       vmaf_backend,
       vmaf_model,

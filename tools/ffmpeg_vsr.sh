@@ -342,12 +342,12 @@ if [ "$HDR_MODE" != "sdr" ]; then
   ffmpeg -v error -y -framerate "$FPS" -i "$FRAME_CACHE/out/frame_%06d.ppm" \
     "${AUDIO_IN_ARGS[@]}" -i "$IN" \
     -map 0:v:0 "${AUDIO_MAP[@]}" -vf "setsar=${SAR}" \
-    "${V_CODEC_ARGS[@]}" -c:a copy "$OUT"
+    "${V_CODEC_ARGS[@]}" -c:a copy -strict -2 "$OUT"
 else
   ffmpeg -v error -y -framerate "$FPS" -i "$FRAME_CACHE/out/frame_%06d.ppm" \
     "${AUDIO_IN_ARGS[@]}" -i "$IN" \
     -map 0:v:0 "${AUDIO_MAP[@]}" -vf "setsar=${SAR}" \
-    -c:v libx264 -crf 18 -pix_fmt yuv420p -c:a copy "$OUT"
+    -c:v libx264 -crf 18 -pix_fmt yuv420p -c:a copy -strict -2 "$OUT"
 fi
 
 echo "[4/4] verifying output consistency ..."

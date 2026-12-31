@@ -890,7 +890,7 @@ test "ffmpeg encode roundtrip produces a decodable file (FR-30)" {
     let e = @codec.FfmpegEncoder::start(
       out,
       @codec.Codec::parse("h264"),
-      24,
+      "24",
       16,
       12,
       @codec.VideoQuality::default_quality(),
@@ -974,7 +974,7 @@ test "audio track describe video-only vs muxed (FR-32)" {
     let e = @codec.FfmpegEncoder::start(
       out,
       @codec.Codec::parse("h264"),
-      24,
+      "24",
       16,
       12,
       @codec.VideoQuality::default_quality(),

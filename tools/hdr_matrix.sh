@@ -75,11 +75,20 @@ if ! ensure_sample sample_hlg.mp4; then
   gen_sample sample_hlg.mp4 arib-std-b67 "max-cll=300,100" \
     || { rm -f "$SAMPLES/sample_hlg.mp4"; echo "failed to generate sample_hlg.mp4" >&2; exit 1; }
 fi
+HAVE_DV=0
 if ! ensure_sample sample_dv.mp4; then
   echo "[gen] Dolby Vision tag sample (dvh1, no RPU) ..."
   rm -f "$SAMPLES/sample_dv.mp4"
-  ffmpeg -v error -y -i "$SAMPLES/sample_hdr10.mp4" -c:v copy -tag:v dvh1 "$SAMPLES/sample_dv.mp4" \
-    || { rm -f "$SAMPLES/sample_dv.mp4"; echo "failed to generate sample_dv.mp4" >&2; exit 1; }
+  if ffmpeg -v error -y -i "$SAMPLES/sample_hdr10.mp4" -c:v copy -tag:v dvh1 "$SAMPLES/sample_dv.mp4" 2>/dev/null; then
+    HAVE_DV=1
+  else
+    # dvh1-in-mp4 muxing needs ffmpeg >= 4.3; older builds reject the tag.
+    # Skip the DV case instead of failing the whole matrix.
+    rm -f "$SAMPLES/sample_dv.mp4"
+    echo "[gen] WARNING: this ffmpeg cannot mux dvh1 in mp4 (needs >= 4.3) — skipping DV case H03"
+  fi
+else
+  HAVE_DV=1
 fi
 if ! ensure_sample sample_sdr.mp4; then
   echo "[gen] SDR sample (x264 8-bit bt709) ..."
@@ -126,8 +135,10 @@ run_hdr_case H01 "HDR10 end-to-end" "$SAMPLES/sample_hdr10.mp4" \
   "input: HDR10" "mastering display: master-display=G(13250,34500)" "light level: max-cll=1000,400"
 run_hdr_case H02 "HLG end-to-end" "$SAMPLES/sample_hlg.mp4" \
   "input: HLG" "light level: max-cll=300,100"
-run_hdr_case H03 "DV tag reported" "$SAMPLES/sample_dv.mp4" \
-  "input: HDR10" "Dolby Vision detected"
+if [ "$HAVE_DV" = "1" ]; then
+  run_hdr_case H03 "DV tag reported" "$SAMPLES/sample_dv.mp4" \
+    "input: HDR10" "Dolby Vision detected"
+fi
 
 # H04: SDR 回归（标准 8-bit 管线不变，8 项校验）
 TOTAL=$((TOTAL + 1))

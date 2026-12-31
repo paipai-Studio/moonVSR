@@ -230,7 +230,7 @@ tools/demo.sh 4
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2
 ```
 
-CLI 原生路径（`run_upscale_video`）的内部流程与 bash 脚本等价：`ffprobe` 探测元信息（分辨率/fps/codec + **HDR 标签与静态 side data 扫描**：stream 级 color_transfer/primaries/color_matrix + 前 5 帧的 Mastering display / Content light level / Dolby Vision 标记）→ `ffmpeg -f rawvideo -pix_fmt rgba pipe:1` 解码管道 → MoonBit `VideoDecoder` 逐帧读取 → 复用 `Processor` 管线（三后端自动路由）→ `FfmpegEncoder` 流式喂帧编码，HDR 源经 x265 时透传 `-master-display` / `-max-cll` / 颜色标签。bash 脚本保留作为能力等价的替代路径，两者输出逐像素一致。
+CLI 原生路径（`run_upscale_video`）的内部流程与 bash 脚本等价：`ffprobe` 探测元信息（分辨率/**分数帧率 r_frame_rate 原串**/SAR/codec + **HDR 标签与静态 side data 扫描**：stream 级 color_transfer/primaries/color_matrix + 前 5 帧的 Mastering display / Content light level / Dolby Vision 标记）→ `ffmpeg -f rawvideo -pix_fmt rgba pipe:1` 解码管道（无 `-r`，逐帧原样交出，不重采样）→ MoonBit `VideoDecoder` 逐帧读取 → 复用 `Processor` 管线（三后端自动路由）→ `FfmpegEncoder` 流式喂帧编码，输出 `-r` 使用源分数帧率原串（如 `30000/1001`）、SAR 经 `setsar` 回写；HDR 源经 x265 时通过 `-x265-params` 透传 `master-display` / `max-cll` 并以 10-bit（Main10）重编码。默认 `--audio-track all` 时输入容器音轨以 `-c:a copy` 流复制回输出。bash 脚本保留作为能力等价的替代路径，两者输出逐像素一致。
 
 ## 实测数据
 
@@ -335,14 +335,14 @@ tools/container_matrix.sh --regen         # 忽略缓存，强制重新生成样
 CLI 原生路径通过 `--audio-track` 参数控制视频输入时的音轨处理：
 
 ```bash
-# CLI 原生路径：video input 时 --audio-track 选择音轨
-./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2          # 默认不处理音轨（decoder -an）
+# CLI 原生路径：video input 时 --audio-track 选择音轨（默认 all = 全部流复制透传）
+./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2          # 透传全部音轨（-c:a copy，默认）
 ./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2 --audio-track none    # 明确丢弃音轨
 ./moonbit-vsr upscale --in in.mkv --out out.mkv --scale 2 --audio-track 0,2    # 保留第 1、3 条
 ./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2 --audio in.wav       # mux 外部音轨文件（AAC 重编码 + -shortest）
 ```
 
-bash 脚本路径始终 `-c:a copy`（透传不重编码），能力更完整：
+两条路径的音频处理一致：音轨以流复制（`-c:a copy`）透传，不重编码、不丢轨；范围选择（`--start/--end`、`--start-frame/--end-frame`）会把音轨裁剪到处理区间。
 
 ```bash
 tools/ffmpeg_vsr.sh in.mp4 out.mp4 2 0.6 0.2                # 透传全部音轨（默认）
@@ -485,7 +485,7 @@ CLI 原生路径（`run_upscale_video`）通过 `probe_video()` 驱动的 ffprob
 | `side_data_list.side_data_type = Content light level metadata` | has_content_light_level=true（max_content / max_average） |
 | 以上均不满足 | SDR |
 
-两种路径（CLI 原生 + bash 脚本）均在管线开始时显式提示，不静默降级。CLI 原生路径当前走 MoonBit encoder（内部 8bit pixel buffer），通过 `build_hdr_encode_args()` 把扫描到的 HDR metadata 拼入 ffmpeg 编码参数——x264 只支持颜色标签子集（transfer/primaries/colorspace），x265 额外支持 `-master-display` 和 `-max-cll`。bash 脚本路径才真做 10bit 重编码（`-pix_fmt yuv420p10le`），用于 HDR 源的完整像素精度保留。
+两种路径（CLI 原生 + bash 脚本）均在管线开始时显式提示，不静默降级。CLI 原生路径走 MoonBit encoder（内部 8bit pixel buffer），通过 `build_hdr_encode_args()` 把扫描到的 HDR metadata 拼入 ffmpeg 编码参数——两个编码器都写颜色标签子集（transfer/primaries/colorspace），x265 额外通过 `-x265-params` 携带 `master-display` / `max-cll`（x265 选项键，数值换算回 x265 整数域：xy×50000、lum×10000），且 HDR + h265 输出固定 10-bit（`yuv420p10le`，Main10）；HDR 输入未显式指定 `--codec` 时自动切 h265，显式 `--codec h264` 保留选择并警告仅保留色彩标签。bash 脚本路径同样做 10bit 重编码（`-pix_fmt yuv420p10le`），用于 HDR 源的完整像素精度保留。
 
 ```
 [hdr] input is HDR10 (transfer=smpte2084, primaries=bt2020nc, mastering-display=yes, content-light=yes); internal upscale is 8-bit, HDR metadata passes through on h265 encode
@@ -495,8 +495,8 @@ CLI 原生路径（`run_upscale_video`）通过 `probe_video()` 驱动的 ffprob
 
 | 输入 | 提示 | CLI 原生路径处理 | bash 脚本路径处理 |
 | --- | --- | --- | --- |
-| HDR10（smpte2084 + mastering display / CLL） | `[hdr] input is HDR10 ...` | 8bit 超分 + h265 encoder 写入 `-master-display / -max-cll / color tags`；x264 仅保留 color tags | 完整 10bit 重编码，metadata + 像素精度均保留 |
-| HLG（arib-std-b67） | `[hdr] input is HLG ...` | color tags 透传；x265 若有 CLL 也写 `-max-cll` | 完整 10bit 重编码 |
+| HDR10（smpte2084 + mastering display / CLL） | `[hdr] input is HDR10 ...` | 10bit h265 重编码，`-x265-params` 写入 `master-display / max-cll / color tags`；显式 h264 仅保留 color tags 并警告 | 完整 10bit 重编码，metadata + 像素精度均保留 |
+| HLG（arib-std-b67） | `[hdr] input is HLG ...` | 10bit h265 重编码，color tags + CLL（`max-cll`）透传 | 完整 10bit 重编码 |
 | Dolby Vision（dvh1/dvhe tag） | `[hdr] WARNING ... DV RPU ...` | 基础层 + color tags 保留，RPU 动态元数据明示不保留 | 同左 |
 | SDR | 无 HDR 日志 | 正常 8bit 路径，行为不变 | 同左 |
 
