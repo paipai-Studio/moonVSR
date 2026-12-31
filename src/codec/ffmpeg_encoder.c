@@ -33,6 +33,19 @@ int vsr_ffmpeg_available(void) {
   return rc == 0 ? 1 : 0;
 }
 
+// 1 when this ffmpeg understands the -display_rotation input option
+// (ffmpeg 6.0+). On 6.x the mov muxer no longer honours the legacy
+// `rotate`/`rotation` stream metadata — not even on the -c copy path —
+// so rotation injection must switch to -display_rotation there.
+int vsr_ffmpeg_display_rotation_support(void) {
+#if defined(_WIN32)
+  int rc = system("ffmpeg -hide_banner -h full 2>nul | findstr /C:\"display_rotation\" >nul 2>nul");
+#else
+  int rc = system("ffmpeg -hide_banner -h full 2>/dev/null | grep -q display_rotation");
+#endif
+  return rc == 0 ? 1 : 0;
+}
+
 // Opens ffmpeg with its stdin connected to the returned handle.
 void *vsr_ffmpeg_open(const char *cmd_data, int cmd_len) {
   char buf[4096];

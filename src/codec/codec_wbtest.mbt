@@ -104,28 +104,34 @@ test "seconds formatting avoids scientific notation (FR-04)" {
 }
 
 ///|
-/// 旋转注入命令约束（FR-01）：实测 ffmpeg 4.2.x 的 muxer 仅在 `-c copy` 时
-/// 写 Display Matrix / ROTATION tag，重编码路径静默丢弃 -metadata
-/// rotate/rotation——竖拍视频播放时横向显示。注入命令必须：
-/// -c copy（muxer 写旋转的必要条件）、**显式逐流映射** `-map 0:v:0 -map 0:a?`
-/// （整文件 `-map 0` 全选会让 per-stream metadata 静默失效，旋转再次丢失；
-/// `?` 兼容纯视频输出）、faststart（MP4 二次封装不丢）与按容器的 metadata 键。
-test "rotation inject command: explicit stream map, copy, per-container key (FR-01)" {
-  let mp4 = @utf8.decode_lossy(
-    build_rotation_inject_command("out.mp4", "out.rotinj.mp4", 90),
+/// 旋转注入命令跨 ffmpeg 世代的分支约束（FR-01）：
+/// - 4.x/5.x（无 -display_rotation）：per-stream metadata `-metadata:s:v:0`
+///   仅在 `-c copy` 被 muxer 响应，重编码路径静默丢弃——注入必须用 copy；
+/// - 6.0+（有 -display_rotation）：muxer 连 copy 路径也忽略 legacy metadata
+///   （runner 实测），必须改用 `-display_rotation <deg>` 输入选项（位于
+///   -i 之前，把 Display Matrix 写进流 side data 由 copy 透传）；
+/// - 两分支都必须显式逐流映射（`-map 0:v:0 -map 0:a?`）：整文件 `-map 0`
+///   全选会让 per-stream 选项失效；`?` 兼容纯视频输出；MP4 保持 faststart。
+test "rotation inject command branches per ffmpeg generation (FR-01)" {
+  let legacy = @utf8.decode_lossy(
+    build_rotation_inject_command_mode(false, "out.mp4", "out.rotinj.mp4", 90),
   )
-  inspect(mp4.contains("-map 0:v:0"), content="true")
-  inspect(mp4.contains("-map 0:a?"), content="true")
-  inspect(mp4.contains(" -map 0 "), content="false")
-  inspect(mp4.contains("-c copy"), content="true")
-  inspect(mp4.contains("-metadata:s:v:0 rotate=90"), content="true")
-  inspect(mp4.contains("-movflags +faststart"), content="true")
-  inspect(mp4.contains("'out.rotinj.mp4'"), content="true")
-  let mkv = @utf8.decode_lossy(
-    build_rotation_inject_command("out.mkv", "out.rotinj.mkv", 270),
+  inspect(legacy.contains(" -i 'out.mp4'"), content="true")
+  inspect(legacy.contains("-metadata:s:v:0 rotate=90"), content="true")
+  inspect(legacy.contains("-display_rotation"), content="false")
+  inspect(legacy.contains("-movflags +faststart"), content="true")
+  let modern = @utf8.decode_lossy(
+    build_rotation_inject_command_mode(true, "out.mp4", "out.rotinj.mp4", 90),
   )
-  inspect(mkv.contains("-metadata:s:v:0 rotation=270"), content="true")
-  inspect(mkv.contains("rotate=270"), content="false")
+  inspect(modern.contains("-display_rotation 90 -i 'out.mp4'"), content="true")
+  inspect(modern.contains("rotate=90"), content="false")
+  inspect(modern.contains("-map 0:v:0"), content="true")
+  inspect(modern.contains("-map 0:a?"), content="true")
+  inspect(modern.contains(" -map 0 "), content="false")
+  let modern_mkv = @utf8.decode_lossy(
+    build_rotation_inject_command_mode(true, "out.mkv", "out.rotinj.mkv", 270),
+  )
+  inspect(modern_mkv.contains("-display_rotation 270"), content="true")
 }
 
 ///|

@@ -8,6 +8,9 @@
 extern "C" fn vsr_ffmpeg_available() -> Int32 = "vsr_ffmpeg_available"
 
 ///|
+extern "C" fn vsr_ffmpeg_display_rotation_support() -> Int32 = "vsr_ffmpeg_display_rotation_support"
+
+///|
 #borrow(cmd)
 extern "C" fn vsr_ffmpeg_open(cmd : Bytes, cmd_len : Int32) -> Int64 = "vsr_ffmpeg_open"
 
@@ -618,24 +621,53 @@ fn rotation_tmp_path(output : String) -> String {
 }
 
 ///|
-/// Builds the stream-copy inject command: `ffmpeg -y -i <encoded> -map 0:v:0
-/// -map 0:a? -c copy -metadata:s:v:0 <key>=<rot> [faststart] <injected>`.
-/// Kept as a standalone function so wbtest can pin the critical constraints:
-/// `-c copy` is the only path the muxer actually honours the rotation
-/// metadata on; the streams must be mapped EXPLICITLY (`-map 0:v:0 -map 0:a?`)
-/// because a whole-file `-map 0` makes this ffmpeg silently drop the
-/// per-stream metadata (rotation would be lost again); `?` tolerates
-/// video-only outputs.
+/// Builds the stream-copy inject command for the detected ffmpeg
+/// generation. Kept as a standalone function so wbtest can pin the
+/// critical constraints of BOTH branches:
+///
+/// - ffmpeg 4.x/5.x (`-display_rotation` unsupported): per-stream metadata
+///   `-metadata:s:v:0 <key>=<rot>` is honoured by the muxer on `-c copy`
+///   and silently dropped everywhere else;
+/// - ffmpeg 6.0+ (`-display_rotation` available): the muxer ignores the
+///   legacy metadata even on `-c copy` (regression seen on runners), and
+///   `-display_rotation <deg>` — an INPUT option, so it sits before `-i` —
+///   sets the stream's display-matrix side data that the copy transparently
+///   carries into the output;
+/// - both branches map streams explicitly (`-map 0:v:0 -map 0:a?`): a
+///   whole-file `-map 0` makes per-stream options misbehave, and `?`
+///   tolerates video-only outputs; MP4 keeps +faststart.
 fn build_rotation_inject_command(
   encoded : String,
   injected : String,
   rotation : Int32,
 ) -> Bytes {
-  let key = rotation_meta_key(encoded)
-  let cmd =
+  build_rotation_inject_command_mode(
+    vsr_ffmpeg_display_rotation_support() == 1,
+    encoded,
+    injected,
+    rotation,
+  )
+}
+
+///|
+/// Version-explicit variant of build_rotation_inject_command for wbtest:
+/// wbtests cannot assume which ffmpeg generation runs them, so both command
+/// shapes are pinned via this function.
+fn build_rotation_inject_command_mode(
+  use_display_rotation : Bool,
+  encoded : String,
+  injected : String,
+  rotation : Int32,
+) -> Bytes {
+  let cmd = if use_display_rotation {
+    "ffmpeg -y -loglevel error -display_rotation \{rotation} -i " + shell_quote(encoded) +
+    " -map 0:v:0 -map 0:a? -c copy" + container_flags(injected) + " " + shell_quote(injected)
+  } else {
+    let key = rotation_meta_key(encoded)
     "ffmpeg -y -loglevel error -i " + shell_quote(encoded) +
     " -map 0:v:0 -map 0:a? -c copy -metadata:s:v:0 \{key}=\{rotation}" +
     container_flags(injected) + " " + shell_quote(injected)
+  }
   @utf8.encode(cmd)
 }
 

@@ -160,9 +160,21 @@ if [ "$REGEN" = "1" ] || [ ! -s "$SAMPLES/sample_ntsc.mkv" ]; then
     && echo "[gen] $SAMPLES/sample_ntsc.mkv"
 fi
 
-ensure_sample sample_rot90.mp4 \
-  ffmpeg -v error -y -i "$SAMPLES/sample_ntsc.mp4" -c copy -metadata:s:v:0 rotate=90 \
-    "$SAMPLES/sample_rot90.mp4"
+# 旋转样本的 metadata 写入按 ffmpeg 能力分支：6.0+ 的 mov muxer 连 -c copy
+# 路径也不再响应 legacy rotate/rotation metadata（runner 实测），改用
+# -display_rotation 输入选项（把 Display Matrix 写进流 side data 由 copy
+# 透传）；4.x/5.x 仅 metadata 路径有效。
+FF_HAS_DISPLAY_ROTATION="$(ffmpeg -hide_banner -h full 2>/dev/null | grep -c display_rotation || true)"
+
+if [ "${FF_HAS_DISPLAY_ROTATION:-0}" -ge 1 ]; then
+  ensure_sample sample_rot90.mp4 \
+    ffmpeg -v error -y -display_rotation 90 -i "$SAMPLES/sample_ntsc.mp4" -c copy \
+      "$SAMPLES/sample_rot90.mp4"
+else
+  ensure_sample sample_rot90.mp4 \
+    ffmpeg -v error -y -i "$SAMPLES/sample_ntsc.mp4" -c copy -metadata:s:v:0 rotate=90 \
+      "$SAMPLES/sample_rot90.mp4"
+fi
 
 # N14 方向样本：红|蓝水平拼接（左红右蓝，方向可判定），再按容器写 rotate=90。
 # 专用于校验旋转源的"画面编码方向"——左红右蓝一旦被解码端 autorotate 物理转置
@@ -175,9 +187,15 @@ ensure_sample sample_orient.mp4 \
     -pix_fmt yuv420p -c:v libx264 \
     "$SAMPLES/sample_orient.mp4"
 
-ensure_sample sample_orient_rot90.mp4 \
-  ffmpeg -v error -y -i "$SAMPLES/sample_orient.mp4" -c copy -metadata:s:v:0 rotate=90 \
-    "$SAMPLES/sample_orient_rot90.mp4"
+if [ "${FF_HAS_DISPLAY_ROTATION:-0}" -ge 1 ]; then
+  ensure_sample sample_orient_rot90.mp4 \
+    ffmpeg -v error -y -display_rotation 90 -i "$SAMPLES/sample_orient.mp4" -c copy \
+      "$SAMPLES/sample_orient_rot90.mp4"
+else
+  ensure_sample sample_orient_rot90.mp4 \
+    ffmpeg -v error -y -i "$SAMPLES/sample_orient.mp4" -c copy -metadata:s:v:0 rotate=90 \
+      "$SAMPLES/sample_orient_rot90.mp4"
+fi
 
 # N15 分数帧率帧号样本：30 帧 30000/1001 fps（film），每帧左上角 12 个黑白
 # 块编码帧号（低位在前，规格与 tools/lib/verify_range.py 一致）。metadata
@@ -354,6 +372,7 @@ fi
 #   ② 输出仍带 rotate=90（显示旋转经 metadata 保持）；
 #   ③ 画面左红右蓝保持（用 -noautorotate 解码首帧验证，错乱/转置即失败）。
 if run_up N14 "$SAMPLES/sample_orient_rot90.mp4" "$WORK/n14.mp4"; then
+  srot="$(rot_of "$SAMPLES/sample_orient_rot90.mp4")"
   wh="$(ffprobe -v error -show_entries stream=width,height -print_format csv=p=0 "$WORK/n14.mp4" 2>/dev/null | head -1)"
   vcnt="$(ffprobe -v error -select_streams v -show_entries stream=index -of csv=p=0 "$WORK/n14.mp4" 2>/dev/null | grep -c '[0-9]')"
   orot="$(rot_of "$WORK/n14.mp4")"
@@ -378,7 +397,9 @@ verdict = 'ok' if (lr - rr > 60 and rb - lb > 60) else 'sideways-or-garbled'
 print(f'left(R={lr:.0f},B={lb:.0f}) right(R={rr:.0f},B={rb:.0f}) {verdict}')
 PYEOF
 )"
-  if [ "$wh" = "640,360" ] && [ "$orot" = "90" ] && [ "${vcnt:-0}" = "1" ] && echo "$orient" | grep -q ' ok$'; then
+  # 旋转值断言自洽（orot == srot）：-display_rotation（6.x）与 metadata
+  # rotate=（4.x/5.x）对 ffprobe 读数等效但语义来源不同，不写死角度值。
+  if [ "$wh" = "640,360" ] && [ "$orot" = "$srot" ] && [ "${srot:-0}" != "0" ] && [ "${vcnt:-0}" = "1" ] && echo "$orient" | grep -q ' ok$'; then
     ok_line N14 "旋转画面方向未转置未错乱（$wh rot=$orot vstreams=$vcnt $orient）"
   else
     echo "wh=$wh rot=$orot vstreams=$vcnt orient=$orient" > "$WORK/check_N14.log"
