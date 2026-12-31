@@ -1,0 +1,104 @@
+# FR-41 真值验收：主 CI 的 ffmpeg 无 libvmaf（vmaf_matrix.sh 自动落到 stub
+# 后端，只验证参数/帧对/报告链路）。本 workflow 按需编译带 libvmaf 的
+# ffmpeg 并用真实 VMAF 分数跑同一套矩阵，作为定期/手动的真值验收。
+name: VMAF real-backend acceptance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1" # 每周一 03:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vmaf-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vmaf:
+    name: FR-41 with real libvmaf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MOONVSR_BIN: ${{ github.workspace }}/_build/native/debug/build/cmd/main/main.exe
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install MoonBit
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.moon/bin:$PATH"
+          if ! command -v moon >/dev/null 2>&1; then
+            curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          fi
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          moon version
+
+      - name: Setup Node.js (wgpu_mbt prebuild)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build moonVSR binaries
+        run: |
+          moon update
+          moon build --target native
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build nasm pkg-config libx264-dev
+
+      - name: Build libvmaf
+        run: |
+          git clone --depth 1 --branch v3.0.0 https://github.com/Netflix/vmaf.git /tmp/vmaf
+          cd /tmp/vmaf/libvmaf
+          meson setup build --buildtype=release
+          ninja -C build
+          sudo ninja -C build install
+          sudo ldconfig
+          export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:$PKG_CONFIG_PATH
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+
+      - name: Build ffmpeg with libvmaf
+        run: |
+          git clone --depth 1 --branch n6.1 https://git.ffmpeg.org/ffmpeg.git /tmp/ffmpeg-src
+          cd /tmp/ffmpeg-src
+          ./configure --enable-gpl --enable-libx264 --enable-libvmaf \
+            --disable-ffplay --disable-doc
+          make -j$(nproc)
+          ./ffmpeg -hide_banner -filters 2>/dev/null | grep -w libvmaf
+
+      - name: Run FR-41 acceptance with real libvmaf
+        run: |
+          export PATH="/tmp/ffmpeg-src:$PATH"
+          ffmpeg -version
+          bash tools/vmaf_matrix.sh
+
+      - name: Collect failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "== git status =="
+            git status --short || true
+            echo
+            echo "== ffmpeg =="
+            ffmpeg -hide_banner -filters 2>/dev/null | grep -w libvmaf \
+              || echo "(libvmaf filter missing)"
+            echo
+            echo "== pkg-config libvmaf =="
+            pkg-config --modversion libvmaf || true
+          } > vmaf-diagnostics.txt
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmaf-diagnostics
+          path: vmaf-diagnostics.txt
+          if-no-files-found: ignore
+          retention-days: 7

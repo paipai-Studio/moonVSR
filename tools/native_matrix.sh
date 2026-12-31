@@ -179,6 +179,43 @@ ensure_sample sample_orient_rot90.mp4 \
   ffmpeg -v error -y -i "$SAMPLES/sample_orient.mp4" -c copy -metadata:s:v:0 rotate=90 \
     "$SAMPLES/sample_orient_rot90.mp4"
 
+# N15 分数帧率帧号样本：30 帧 30000/1001 fps（film），每帧左上角 12 个黑白
+# 块编码帧号（低位在前，规格与 tools/lib/verify_range.py 一致）。metadata
+# fps 数值正确不等于帧内容未被 dup/drop——逐帧对号才能锁死分数帧率契约。
+if [ "$REGEN" = "1" ] || [ ! -s "$SAMPLES/sample_film_frames.mp4" ]; then
+  rm -f "$SAMPLES/sample_film_frames.mp4"
+  FWORK="$(mktemp -d)"
+  python3 - "$FWORK" 30 <<'PYEOF'
+import os, sys
+
+out, N = sys.argv[1], int(sys.argv[2])
+W, H = 320, 180
+base = bytearray()
+for y in range(H):
+    for x in range(W):
+        base += bytes(((x * 255) // W, (y * 255) // H, 96))
+for i in range(N):
+    buf = bytearray(base)
+    for b in range(12):
+        v = 255 if (i >> b) & 1 else 0
+        x0 = 8 + b * 10
+        for yy in range(8, 16):
+            for xx in range(x0, x0 + 8):
+                k = (yy * W + xx) * 3
+                buf[k] = buf[k + 1] = buf[k + 2] = v
+    with open(os.path.join(out, "ref_%06d.ppm" % i), "wb") as f:
+        f.write(b"P6\n%d %d\n255\n" % (W, H) + bytes(buf))
+PYEOF
+  ffmpeg -v error -y -framerate "30000/1001" -i "$FWORK/ref_%06d.ppm" \
+    -vsync 0 -c:v libx264 -crf 0 -pix_fmt yuv420p \
+    "$SAMPLES/sample_film_frames.mp4" \
+    || { echo "[gen] failed to generate sample_film_frames.mp4" >&2; exit 2; }
+  rm -rf "$FWORK"
+  echo "[gen] $SAMPLES/sample_film_frames.mp4"
+else
+  echo "[cache] reuse $SAMPLES/sample_film_frames.mp4"
+fi
+
 # ------------------------------------------------------------------ cases --
 echo "case  request                         detail"
 echo "---------------------------------------------------------------------------"
@@ -349,6 +386,70 @@ PYEOF
   fi
 else
   fail_line N14 "旋转画面方向 run" "$WORK/run_N14.log"
+fi
+
+# N15 分数帧率画面级契约：帧号编码样本（30000/1001）超分后逐帧全序列对号。
+# N02 只验 fps 数值，R 系列只验首末帧号——中间帧被 dup/drop/重排时两者都
+# 可能假通过；逐帧比对锁死"每一帧都是正确的源帧、无重采样副作用"。
+if run_up N15 "$SAMPLES/sample_film_frames.mp4" "$WORK/n15.mp4"; then
+  fps="$(ffprobe -v error -show_entries stream=r_frame_rate -print_format csv=p=0 "$WORK/n15.mp4" 2>/dev/null | head -1)"
+  frames="$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of default=nw=1:nk=1 "$WORK/n15.mp4" 2>/dev/null)"
+  seqok="$(python3 - "$WORK/n15.mp4" <<'PYEOF'
+import os, subprocess, sys, tempfile
+
+BITS, BLOCK, GAP, X0, Y0 = 12, 8, 2, 8, 8
+
+def read_ppm(path):
+    data = open(path, "rb").read()
+    pos = 2
+    vals = []
+    while len(vals) < 3:
+        while data[pos:pos+1].isspace():
+            pos += 1
+        if data[pos:pos+1] == b"#":
+            while data[pos:pos+1] not in (b"", b"\n"):
+                pos += 1
+            continue
+        start = pos
+        while not data[pos:pos+1].isspace():
+            pos += 1
+        vals.append(data[start:pos])
+    pos += 1
+    w, h = int(vals[0]), int(vals[1])
+    return w, h, data[pos:pos + w*h*3]
+
+def frame_id(path):
+    w, h, px = read_ppm(path)
+    val = 0
+    for b in range(BITS):
+        cx = 2 * (X0 + b * (BLOCK + GAP)) + BLOCK
+        cy = 2 * Y0 + BLOCK
+        if px[(cy * w + cx) * 3] > 127:
+            val |= 1 << b
+    return val
+
+video = sys.argv[1]
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run(["ffmpeg", "-v", "error", "-i", video, "-vsync", "0",
+                    "-f", "image2", "-c:v", "ppm",
+                    os.path.join(tmp, "f_%06d.ppm")], check=True)
+    files = sorted(f for f in os.listdir(tmp) if f.endswith(".ppm"))
+    got = [frame_id(os.path.join(tmp, f)) for f in files]
+expect = list(range(30))
+if got == expect:
+    print("ok")
+else:
+    print("mismatch got=%s..len=%d" % (got[:8], len(got)))
+PYEOF
+)"
+  if [ "$fps" = "30000/1001" ] && [ "$frames" = "30" ] && [ "$seqok" = "ok" ]; then
+    ok_line N15 "分数帧率帧号逐帧对号（fps=$fps frames=$frames $seqok）"
+  else
+    echo "fps=$fps frames=$frames seq=$seqok" > "$WORK/check_N15.log"
+    fail_line N15 "分数帧率帧号逐帧对号" "$WORK/check_N15.log"
+  fi
+else
+  fail_line N15 "分数帧率帧号逐帧对号 run" "$WORK/run_N15.log"
 fi
 
 # ----------------------------------------------------------------- summary --

@@ -65,9 +65,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # CUDA/WebGPU packages are intentionally excluded: hosted runners
-          # have neither a CUDA device nor a usable WebGPU adapter.
-          for pkg in src/core src/codec src/api src/infer src/onnx src/sdk cmd/main cmd/wasm; do
+          # src/gpu is included: its device-dependent tests skip explicitly
+          # (pass with note) when no WebGPU adapter/device is available.
+          # src/cuda stays excluded: hosted runners have no CUDA device.
+          for pkg in src/core src/codec src/gpu src/api src/infer src/onnx src/sdk cmd/main cmd/wasm; do
             echo "::group::moon test $pkg"
             moon test --target native --package "IvanAXu/moonvsr/$pkg"
             echo "::endgroup::"
@@ -90,6 +91,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
+
+      - name: FR-01 native video path acceptance
+        run: bash tools/native_matrix.sh
 
       - name: FR-12 config/video acceptance
         run: bash tools/config_matrix.sh
