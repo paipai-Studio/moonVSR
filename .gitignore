@@ -30,6 +30,7 @@ fixtures/codecs/
 fixtures/containers/
 fixtures/config/
 fixtures/hdr/
+fixtures/native/
 fixtures/quality/
 fixtures/range/
 fixtures/resume/

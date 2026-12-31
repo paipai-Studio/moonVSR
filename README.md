@@ -145,7 +145,7 @@ moon build --target native --release
 ./moonbit-vsr upscale --in in.mp4 --out clip.mp4 --scale 2 --start 5.0 --end 20.0
 ./moonbit-vsr upscale --in in.mp4 --out clip.mp4 --scale 2 --start-frame 100 --end-frame 500
 
-# 音轨选择（FR-04）：--audio-track all（默认）/ none / 0,2（索引逗号分隔）
+# 音轨选择（FR-04）：--audio-track all（默认，全部 -c:a copy 流复制透传）/ none / 0,2（索引逗号分隔）
 ./moonbit-vsr upscale --in in.mp4 --out out.mp4 --scale 2 --audio-track none
 ./moonbit-vsr upscale --in in.mkv --out out.mkv --scale 2 --audio-track 1
 
@@ -200,7 +200,7 @@ tools/gpu_watch.sh
 tools/verify_video.sh source.mp4 output_2x.mp4 2
 ```
 
-校验 8 项基本要素：帧数、帧率、时长（容差 `max(50ms, 1.5 帧)`）、分辨率（源 × scale）、画面宽高比、音轨数量与时长、全片解码错误、像素格式（不一致仅告警）。结果分 PASS / WARN / FAIL，退出码 `0`（通过）/ `1`（不通过）/ `2`（文件损坏或参数错误）。
+校验 8 项基本要素：帧数、帧率、时长（容差 `max(50ms, 1.5 帧)`）、分辨率（源 × scale）、画面宽高比、音轨数量与时长、全片解码错误、像素格式（不一致仅告警）；源为 HDR10/HLG 时自动启用第 9 项——色彩标签逐值一致、输出 10-bit、mastering display / light level 逐值一致（SDR 源跳过，保持 8 项结构）。结果分 PASS / WARN / FAIL，退出码 `0`（通过）/ `1`（不通过）/ `2`（文件损坏或参数错误）。
 
 ```
   [PASS] frame count    30 == 30
@@ -259,8 +259,9 @@ CLI 原生路径（`run_upscale_video`）的内部流程与 bash 脚本等价：
 ## 测试
 
 ```bash
-moon test --target native      # 单元测试 102 个：core 21 + webgpu 6 + cuda 12 + main 31 + infer 18 + onnx 14
+moon test --target native      # 单元测试 159 个：codec 7 + main 70 + core 36 + infer 21 + onnx 14 + api 5 + wasm 3 + sdk 3（gpu/cuda 用例需 GPU 硬件）
 tools/test_cases.sh --with-unit   # 完整测试案例集（10 个用例，自动构造正/异常视频）
+tools/native_matrix.sh            # FR-01/04/05/06 原生视频路径自检矩阵（分数帧率/音轨/SAR/HDR 端到端）
 tools/container_matrix.sh         # FR-01 容器支持矩阵（MP4/MOV/MKV/AVI/WebM）
 tools/codec_matrix.sh             # FR-02 编码支持矩阵（H.264/H.265/VP9）
 tools/raw_matrix.sh               # FR-03 原始帧序列输入（YUV/RGB）
@@ -298,6 +299,37 @@ tools/precision_matrix.sh         # FR-22 FP32/FP16/INT8 精度切换与输出�
 | U01 | MoonBit 全部单元测试 | 16/16 |
 
 `--keep` 保留 fixture 与失败日志；失败用例会写 `fail_<ID>.log`。
+
+### 原生视频路径自检矩阵（验收回归防护）
+
+2026-12-31 验收失败的复盘结论：原生路径（`run_upscale_video`）此前没有
+任何矩阵覆盖——audio/container/hdr/range 矩阵全部只测 bash 管线或帧序列
+路径，四类缺陷（分数帧率被整数截断、`--audio-track` 默认丢音轨、HDR10
+元数据以非法 ffmpeg 选项拼接导致编码失败、SAR 未写回）直到人工验收才暴露。
+
+两层自检防此类回归：
+
+1. **单元级**（`moon test src/codec cmd/main`）固化关键约束：解码命令禁止
+   输出侧 `-r`（防重采样回归）、分数 fps/SAR 校验边界、HDR 元数据必须是
+   `-x265-params` 键值形式（裸 `-master-display` 会让 ffmpeg 直接退出）。
+2. **端到端**（`tools/native_matrix.sh`）把验收要点固化为 12 个用例，
+   与 `verify_video.sh`/`verify_audio.py`/`verify_hdr.py` 逐条联动：
+
+| ID | 用例 | 校验 |
+| --- | --- | --- |
+| N01 | 29.97fps + 双音轨 + SAR 9:8 | 帧率精确一致、音轨流复制透传、宽高比保持 |
+| N02 | 23.976fps | 分数帧率保持 |
+| N03/N04 | HDR10 / HLG | 10-bit 输出 + 元数据逐值一致 |
+| N05–N07 | `--audio-track 1 / none / 0,1` | 选择、丢弃、多选与音画同步 |
+| N08/N09 | 帧范围 / 秒范围 | 帧数精确 + 透传音轨裁剪对齐 |
+| N10 | MKV 往返 | 容器无关的关键属性保持 |
+| N11/N12 | 显式 h264+HDR / h265+SDR | 明确警告不静默降级 / 编码器选择生效 |
+
+```bash
+tools/native_matrix.sh            # 12 用例，样本缓存于 fixtures/native/
+tools/native_matrix.sh --regen    # 强制重建样本
+KEEP=1 tools/native_matrix.sh     # 保留工作目录排查失败用例
+```
 
 ### 容器支持矩阵（FR-01）
 
@@ -1196,7 +1228,7 @@ CLI 用法：
 - **帧率**：`--fps`（1..240，默认 24），ffprobe `r_frame_rate` 与指定值一致；
 - **CRF**：`--crf 0..51`（0 = 准无损，51 = 最差；不指定用编码器默认 libx264 crf 23 / libx265 crf 28）；
 - **码率**：`--bitrate 4M|2500k|4000`（纯数字按 kbps 解析）；**CRF 与码率互斥**（ffmpeg 会静默偏好其一，这里明确报错二选一）；
-- **像素格式**：`--pix-fmt yuv420p|yuv422p|yuv444p`（默认 yuv420p 白名单校验，422/444 兼容性下降但支持 4:4:4 无色度采样）；
+- **像素格式**：`--pix-fmt yuv420p|yuv422p|yuv444p|yuv420p10le`（默认 yuv420p 白名单校验，422/444 兼容性下降但支持 4:4:4 无色度采样；`yuv420p10le` 供 HDR 源 h265 重编码使用，HDR 输入未显式指定时自动选用）；
 - **参数生效实证**：ffprobe 元数据逐项对应（r_frame_rate/pix_fmt/bit_rate）；CRF 0/20/40 输出体积单调递减；解码往返质量随参数变化（crf 0 + yuv444p 误差 5.00/255 vs crf 40 + yuv420p 13.25/255，2.65 倍）；`output` 行记录完整质量参数（`(h264, 24 fps, 6 frames, crf 18 yuv444p)`）；
 - 帧目录模式（`--out-dir`）误用质量参数时明确报错引导视频模式。
 

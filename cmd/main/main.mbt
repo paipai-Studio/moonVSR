@@ -28,7 +28,7 @@ fn usage() -> String {
     #|          [--codec h264|h265] (default h264) [--fps 24]; yuv420p output,
     #|          MP4 gets +faststart; --resume and --batch stay frame-output-only
     #|          video quality (FR-31): [--crf 0..51] or [--bitrate 4M|2500k|4000]
-    #|          (mutually exclusive) [--pix-fmt yuv420p|yuv422p|yuv444p]
+    #|          (mutually exclusive) [--pix-fmt yuv420p|yuv422p|yuv444p|yuv420p10le]
     #|          audio track (FR-32): [--audio <file>] muxes an audio input
     #|          (re-encoded to AAC, -shortest keeps audio/video in sync)
     #|          quality report (FR-33): [--report report.json|report.csv]

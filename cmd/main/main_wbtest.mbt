@@ -1394,3 +1394,76 @@ test "progress percent and duration formatting (FR-52)" {
 test "usage documents log format (FR-52)" {
   inspect(usage().contains("--log-format text|json"), content="true")
 }
+
+///|
+/// 回归防护（2026-12-31 验收失败复盘）：构造一份 ffprobe 归一化后的典型
+/// HDR10 VideoInfo（xy 分母 50000、lum 分母 10000），用于固化 HDR 编码参数
+/// 的合法性与数值换算。
+fn hdr_probe_info(
+  is_hdr~ : Bool = true,
+  hlg~ : Bool = false,
+) -> @codec.VideoInfo {
+  {
+    width: 320, height: 180, fps: 30.0, fps_rational: "30/1",
+    sample_aspect_ratio: "1:1",
+    duration: 2.0, total_frames: 60,
+    codec_name: "hevc", container: "mp4", audio_tracks: 0,
+    is_hdr,
+    hdr_mode: if hlg { "hlg" } else { "hdr10" },
+    color_transfer: if hlg { "arib-std-b67" } else { "smpte2084" },
+    color_primaries: "bt2020", color_matrix: "bt2020nc",
+    has_mastering_display: !hlg,
+    mastering_display_x_g: 0.265, mastering_display_y_g: 0.69,
+    mastering_display_x_b: 0.32, mastering_display_y_b: 1.08,
+    mastering_display_x_r: 0.68, mastering_display_y_r: 0.32,
+    mastering_display_wx: 0.3127, mastering_display_wy: 0.329,
+    mastering_display_max_lum: 1000.0, mastering_display_min_lum: 0.0001,
+    has_content_light_level: true, content_light_max: 1000,
+    content_light_avg: 400,
+    is_dolby_vision: false,
+  }
+}
+
+///|
+/// HDR 编码参数必须是 ffmpeg 合法形式：master-display / max-cll 只能作为
+/// `-x265-params` 的键（裸 `-master-display` 选项会让 ffmpeg 直接退出），
+/// 数值换算回 x265 整数域（xy×50000、lum×10000）。
+test "hdr encode args are legal x265-params keys (FR-06)" {
+  let args = build_hdr_encode_args(hdr_probe_info(is_hdr=true), "h265")
+  inspect(args.contains("-x265-params '"), content="true")
+  inspect(
+    args.contains(
+      "master-display=G(13250,34500)B(16000,54000)R(34000,16000)WP(15635,16450)L(10000000,1)",
+    ),
+    content="true",
+  )
+  inspect(args.contains("max-cll=1000,400"), content="true")
+  inspect(args.contains("repeat-headers=1"), content="true")
+  inspect(args.contains("-color_trc smpte2084"), content="true")
+  inspect(args.contains("-color_primaries bt2020"), content="true")
+  inspect(args.contains("-colorspace bt2020nc"), content="true")
+  inspect(args.contains("-master-display "), content="false")
+  inspect(args.contains("-max-cll "), content="false")
+}
+
+///|
+test "hdr encode args hlg carries cll without mastering display (FR-06)" {
+  let args = build_hdr_encode_args(hdr_probe_info(is_hdr=true, hlg=true), "h265")
+  inspect(args.contains("-color_trc arib-std-b67"), content="true")
+  inspect(args.contains("max-cll=1000,400"), content="true")
+  inspect(args.contains("master-display="), content="false")
+}
+
+///|
+test "hdr encode args h264 keeps color tags only (FR-06)" {
+  let args = build_hdr_encode_args(hdr_probe_info(is_hdr=true), "h264")
+  inspect(args.contains("-color_trc smpte2084"), content="true")
+  inspect(args.contains("x265-params"), content="false")
+  inspect(args.contains("master-display"), content="false")
+}
+
+///|
+test "hdr encode args empty for sdr input (FR-06)" {
+  inspect(build_hdr_encode_args(hdr_probe_info(is_hdr=false), "h265"), content="")
+  inspect(build_hdr_encode_args(hdr_probe_info(is_hdr=false), "h264"), content="")
+}

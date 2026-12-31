@@ -143,7 +143,7 @@ fn codec_parse_int(s : String, what : String) -> Int32 raise {
       raise Failure::Failure("invalid \{what}: \{s}")
     }
     value = value * 10 + (c - 48)
-    if value > 100000 {
+    if value > 100000000 {
       raise Failure::Failure("invalid \{what}: \{s}")
     }
   }

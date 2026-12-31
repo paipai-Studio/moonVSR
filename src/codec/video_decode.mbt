@@ -74,8 +74,9 @@ pub fn video_probe_available() -> Bool {
 
 ///|
 /// Probed video metadata (FR-01/FR-06). Filled from the ffprobe JSON
-/// (streams + first 5 frames' side data).
-pub struct VideoInfo {
+/// (streams + first 5 frames' side data). `pub(all)` so tests and callers
+/// can construct it directly (it is a plain data record, not a stateful type).
+pub(all) struct VideoInfo {
   width : Int32
   height : Int32
   fps : Double

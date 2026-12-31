@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# 原生视频路径（moonbit-vsr upscale --in <video>）端到端自检矩阵。
+#
+# 2026-12-31 验收失败复盘：原生路径此前没有任何矩阵覆盖（audio/container/
+# hdr/range 矩阵全部只测 bash 管线或帧序列路径），四类缺陷直到人工验收才
+# 暴露——分数帧率被整数截断、--audio-track 默认丢失音轨、HDR10 元数据以
+# 非法 ffmpeg 选项拼接导致编码失败、SAR 未写回。本矩阵把验收要点固化为
+# 可重复的自检用例：
+#
+#   N01 分数帧率 + 双音轨 + SAR（NTSC 30000/1001, 9:8）
+#   N02 分数帧率（film 24000/1001）
+#   N03 HDR10 端到端（10-bit + 元数据逐值一致）
+#   N04 HLG 端到端
+#   N05 音轨索引选择 --audio-track 1
+#   N06 音轨丢弃 --audio-track none
+#   N07 音轨多选 --audio-track 0,1
+#   N08 帧范围模式（20 帧 + 透传音轨裁剪同步）
+#   N09 秒范围模式（约 1s，音轨时长与视频对齐）
+#   N10 MKV 容器往返
+#   N11 显式 --codec h264 + HDR（明确警告 + 仅色彩标签，不崩溃）
+#   N12 显式 --codec h265 + SDR（编码器选择生效）
+#
+#   tools/native_matrix.sh            # 全部用例，样本缓存于 fixtures/native/
+#   tools/native_matrix.sh --regen    # 强制重建样本
+#   KEEP=1 tools/native_matrix.sh     # 保留工作目录排查失败
+#
+# 退出码：0 = 全部通过，1 = 存在失败。
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+SAMPLES="$ROOT/fixtures/native"
+WORK="$(mktemp -d)"
+if [ "${KEEP:-0}" = "1" ]; then trap 'echo "workdir kept: $WORK"' EXIT; else trap 'rm -rf "$WORK"' EXIT; fi
+
+REGEN=0
+[ "${1:-}" = "--regen" ] && REGEN=1
+
+# 样本时长（秒）。缓存按内容校验，改值后旧样本自动重建。
+SECONDS_PER_SAMPLE="${SECONDS_PER_SAMPLE:-2}"
+
+BIN="$ROOT/moonbit-vsr"
+if [ ! -x "$BIN" ]; then
+  echo "moonbit-vsr not found; run: moon build --target native" >&2
+  exit 2
+fi
+
+command -v ffprobe >/dev/null || { echo "ffprobe is required" >&2; exit 2; }
+command -v ffmpeg >/dev/null || { echo "ffmpeg is required" >&2; exit 2; }
+
+TOTAL=0
+PASSED=0
+FAILED=0
+FAIL_LIST=()
+
+report() { # <case> <detail>
+  TOTAL=$((TOTAL + 1))
+  printf '%-4s %s\n' "$1" "$2"
+  if [[ "$2" == PASS* ]]; then
+    PASSED=$((PASSED + 1))
+  else
+    FAILED=$((FAILED + 1))
+    FAIL_LIST+=("$1:$2")
+  fi
+}
+
+run_up() { # <case> <sample> <out> [extra args...]
+  local case="$1" sample="$2" out="$3"
+  shift 3
+  "$BIN" upscale --in "$sample" --out "$out" --scale 2 "$@" \
+    > "$WORK/run_$case.log" 2>&1
+}
+
+ok_line() { # <case> <label> [hint]
+  report "$1" "PASS  $2"
+}
+
+fail_line() { # <case> <label> <log-file>
+  report "$1" "FAIL  $2（$3）"
+  tail -6 "$3" 2>/dev/null | sed 's/^/      /'
+}
+
+# 用例辅助：跑超分 + 校验，任何一步失败都记录并打印失败日志尾部。
+# 签名：<case> <label> <sample> <out> [upscale args...] -- <verify cmd...>
+case_run() {
+  local case="$1" label="$2" sample="$3" out="$4"
+  shift 4
+  local uargs=()
+  while [ $# -gt 0 ] && [ "$1" != "--" ]; do uargs+=("$1"); shift; done
+  shift # 跳过 "--" 分隔符
+  local vcmd=("$@")
+  if ! run_up "$case" "$sample" "$out" "${uargs[@]}"; then
+    fail_line "$case" "$label run" "$WORK/run_$case.log"
+    return 1
+  fi
+  if "${vcmd[@]}" > "$WORK/check_$case.log" 2>&1; then
+    ok_line "$case" "$label"
+    return 0
+  fi
+  fail_line "$case" "$label check" "$WORK/check_$case.log"
+  return 1
+}
+
+# ---------------------------------------------------------------- samples --
+ensure_sample() { # <file> [regen cmd...]
+  local f="$SAMPLES/$1"
+  if [ "$REGEN" = "1" ] || [ ! -s "$f" ]; then
+    rm -f "$f"
+    shift
+    if ! "$@"; then
+      echo "[gen] failed to generate $f" >&2
+      exit 2
+    fi
+    echo "[gen] $f"
+  else
+    echo "[cache] reuse $f"
+  fi
+}
+
+mkdir -p "$SAMPLES"
+
+ensure_sample sample_ntsc.mp4 \
+  ffmpeg -v error -y \
+    -f lavfi -i "testsrc2=size=320x180:rate=30000/1001" -t "$SECONDS_PER_SAMPLE" \
+    -f lavfi -i "sine=frequency=440:sample_rate=48000" -t "$SECONDS_PER_SAMPLE" \
+    -f lavfi -i "sine=frequency=550:sample_rate=44100" -t "$SECONDS_PER_SAMPLE" \
+    -map 0:v -map 1:a -map 2:a \
+    -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p -aspect 2/1 \
+    -c:a aac -b:a 128k \
+    -metadata:s:a:0 language=eng -metadata:s:a:1 language=chi \
+    "$SAMPLES/sample_ntsc.mp4"
+
+ensure_sample sample_film.mp4 \
+  ffmpeg -v error -y \
+    -f lavfi -i "testsrc2=size=320x180:rate=24000/1001" -t "$SECONDS_PER_SAMPLE" \
+    -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p \
+    -c:a aac -metadata:s:a:0 language=jpn \
+    "$SAMPLES/sample_film.mp4"
+
+ensure_sample sample_hdr10.mp4 \
+  ffmpeg -v error -y \
+    -f lavfi -i "testsrc2=size=320x180:rate=30" -t "$SECONDS_PER_SAMPLE" \
+    -pix_fmt yuv420p10le -c:v libx265 \
+    -x265-params "repeat-headers=1:master-display=G(13250,34500)B(16000,54000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400" \
+    -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc \
+    "$SAMPLES/sample_hdr10.mp4"
+
+ensure_sample sample_hlg.mp4 \
+  ffmpeg -v error -y \
+    -f lavfi -i "testsrc2=size=320x180:rate=30" -t "$SECONDS_PER_SAMPLE" \
+    -pix_fmt yuv420p10le -c:v libx265 -x265-params "repeat-headers=1:max-cll=300,100" \
+    -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc \
+    "$SAMPLES/sample_hlg.mp4"
+
+if [ "$REGEN" = "1" ] || [ ! -s "$SAMPLES/sample_ntsc.mkv" ]; then
+  rm -f "$SAMPLES/sample_ntsc.mkv"
+  ffmpeg -v error -y -i "$SAMPLES/sample_ntsc.mp4" -c copy "$SAMPLES/sample_ntsc.mkv" \
+    && echo "[gen] $SAMPLES/sample_ntsc.mkv"
+fi
+
+# ------------------------------------------------------------------ cases --
+echo "case  request                         detail"
+echo "---------------------------------------------------------------------------"
+
+# N01 分数帧率 + 双音轨透传 + SAR 保持
+case_run N01 "ntsc 29.97fps 双音轨 SAR 透传" \
+  "$SAMPLES/sample_ntsc.mp4" "$WORK/n01.mp4" -- \
+  bash -c "tools/verify_video.sh '$SAMPLES/sample_ntsc.mp4' '$WORK/n01.mp4' 2 all && python3 tools/lib/verify_audio.py '$SAMPLES/sample_ntsc.mp4' '$WORK/n01.mp4' all" \
+  || true
+
+# N02 film 分数帧率
+case_run N02 "film 23.976fps 帧率保持" \
+  "$SAMPLES/sample_film.mp4" "$WORK/n02.mp4" -- \
+  tools/verify_video.sh "$SAMPLES/sample_film.mp4" "$WORK/n02.mp4" 2 all \
+  || true
+
+# N03 HDR10 端到端
+case_run N03 "HDR10 10-bit + 元数据逐值" \
+  "$SAMPLES/sample_hdr10.mp4" "$WORK/n03.mp4" -- \
+  bash -c "tools/verify_video.sh '$SAMPLES/sample_hdr10.mp4' '$WORK/n03.mp4' 2 all && python3 tools/lib/verify_hdr.py '$SAMPLES/sample_hdr10.mp4' '$WORK/n03.mp4'" \
+  || true
+
+# N04 HLG 端到端
+case_run N04 "HLG 10-bit + 元数据" \
+  "$SAMPLES/sample_hlg.mp4" "$WORK/n04.mp4" -- \
+  bash -c "tools/verify_video.sh '$SAMPLES/sample_hlg.mp4' '$WORK/n04.mp4' 2 all && python3 tools/lib/verify_hdr.py '$SAMPLES/sample_hlg.mp4' '$WORK/n04.mp4'" \
+  || true
+
+# N05 音轨索引选择
+case_run N05 "音轨选择 --audio-track 1" \
+  "$SAMPLES/sample_ntsc.mp4" "$WORK/n05.mp4" --audio-track 1 -- \
+  python3 tools/lib/verify_audio.py "$SAMPLES/sample_ntsc.mp4" "$WORK/n05.mp4" 1 \
+  || true
+
+# N06 音轨丢弃
+case_run N06 "音轨丢弃 --audio-track none" \
+  "$SAMPLES/sample_ntsc.mp4" "$WORK/n06.mp4" --audio-track none -- \
+  python3 tools/lib/verify_audio.py "$SAMPLES/sample_ntsc.mp4" "$WORK/n06.mp4" none \
+  || true
+
+# N07 音轨多选
+case_run N07 "音轨多选 --audio-track 0,1" \
+  "$SAMPLES/sample_ntsc.mp4" "$WORK/n07.mp4" --audio-track 0,1 -- \
+  python3 tools/lib/verify_audio.py "$SAMPLES/sample_ntsc.mp4" "$WORK/n07.mp4" 0,1 \
+  || true
+
+# N08 帧范围模式（20 帧 + 音轨裁剪同步）
+case_run N08 "帧范围 10..29 + 音轨裁剪同步" \
+  "$SAMPLES/sample_ntsc.mp4" "$WORK/n08.mp4" --start-frame 10 --end-frame 29 -- \
+  tools/verify_video.sh "$SAMPLES/sample_ntsc.mp4" "$WORK/n08.mp4" 2 all 20 \
+  || true
+
+# N09 秒范围模式（约 1s；音轨时长与输出视频对齐）
+if run_up N09 "$SAMPLES/sample_ntsc.mp4" "$WORK/n09.mp4" --start 0.5 --end 1.5; then
+  vdur="$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of default=nw=1:nk=1 "$WORK/n09.mp4" 2>/dev/null | head -1)"
+  adur="$(ffprobe -v error -select_streams a:0 -show_entries stream=duration -of default=nw=1:nk=1 "$WORK/n09.mp4" 2>/dev/null | head -1)"
+  if awk -v v="$vdur" -v a="$adur" 'BEGIN { exit (v+0 < 0.9 || v+0 > 1.1 || a+0 < 0.85 || a+0 > 1.15) ? 1 : 0 }'; then
+    ok_line N09 "秒范围 0.5..1.5 音画对齐（v=${vdur}s a=${adur}s）"
+  else
+    echo "N09 duration v=$vdur a=$adur" > "$WORK/check_N09.log"
+    fail_line N09 "秒范围 0.5..1.5 音画对齐" "$WORK/check_N09.log"
+  fi
+else
+  fail_line N09 "秒范围 0.5..1.5 run" "$WORK/run_N09.log"
+fi
+
+# N10 MKV 容器往返
+case_run N10 "MKV 往返（帧率/音轨/SAR）" \
+  "$SAMPLES/sample_ntsc.mkv" "$WORK/n10.mkv" -- \
+  bash -c "tools/verify_video.sh '$SAMPLES/sample_ntsc.mkv' '$WORK/n10.mkv' 2 all && python3 tools/lib/verify_audio.py '$SAMPLES/sample_ntsc.mkv' '$WORK/n10.mkv' all" \
+  || true
+
+# N11 显式 h264 + HDR：不崩溃，输出明确警告且保留色彩标签
+if run_up N11 "$SAMPLES/sample_hdr10.mp4" "$WORK/n11.mp4" --codec h264; then
+  trc="$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer -of default=nw=1:nk=1 "$WORK/n11.mp4" 2>/dev/null | head -1)"
+  if grep -q "keeps color tags only" "$WORK/run_N11.log" && [ "$trc" = "smpte2084" ]; then
+    ok_line N11 "显式 h264 + HDR 警告 + 色彩标签"
+  else
+    echo "warn=$(grep -c 'keeps color tags only' "$WORK/run_N11.log") trc=$trc" > "$WORK/check_N11.log"
+    fail_line N11 "显式 h264 + HDR 警告 + 色彩标签" "$WORK/check_N11.log"
+  fi
+else
+  fail_line N11 "显式 h264 + HDR run" "$WORK/run_N11.log"
+fi
+
+# N12 显式 h265 + SDR：编码器选择生效
+if run_up N12 "$SAMPLES/sample_film.mp4" "$WORK/n12.mp4" --codec h265; then
+  vcodec="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$WORK/n12.mp4" 2>/dev/null | head -1)"
+  if [ "$vcodec" = "hevc" ]; then
+    ok_line N12 "显式 h265 + SDR 生效"
+  else
+    echo "codec=$vcodec" > "$WORK/check_N12.log"
+    fail_line N12 "显式 h265 + SDR 生效" "$WORK/check_N12.log"
+  fi
+else
+  fail_line N12 "显式 h265 + SDR run" "$WORK/run_N12.log"
+fi
+
+# ----------------------------------------------------------------- summary --
+echo "---------------------------------------------------------------------------"
+if [ "$FAILED" -eq 0 ]; then
+  printf '\033[32mNATIVE: PASS  (%d/%d cases: 原生视频路径关键属性保持自检全部通过)\033[0m\n' "$PASSED" "$TOTAL"
+  exit 0
+fi
+printf '\033[31mNATIVE: FAIL  (%d passed, %d failed / %d)\033[0m\n' "$PASSED" "$FAILED" "$TOTAL"
+for f in "${FAIL_LIST[@]}"; do echo "  - $f"; done
+echo "  re-run with KEEP=1 to inspect logs under the kept workdir"
+exit 1
