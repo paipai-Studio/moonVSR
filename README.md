@@ -78,6 +78,44 @@ tools/          demo、视频管线、运行监控、各 FR 验收矩阵脚本
 fixtures/       测试样本（fixtures/models/ 为 FR-20/21/22 示例模型文件）
 ```
 
+## 安装
+
+**作为 MoonBit 库依赖**（[mooncakes.io](https://mooncakes.io/docs/IvanAXu/moonvsr)，含 SDK 与超分核心）：
+
+```bash
+moon add IvanAXu/moonvsr
+```
+
+库内可复用入口：`src/sdk`（Session 单帧/文件/目录超分，FR-54）、`src/core`（纯算法：Lanczos3 / 边缘锐化 / 时序融合 / PSNR，无 GPU 依赖）、`src/codec`（视频解码探测与编码编排）。最小可运行示例：
+
+```bash
+moon run examples/sdk_upscale -- \
+  --model fixtures/models/sample_unsharp_v1.json \
+  --in frame.ppm --out out.ppm
+```
+
+**作为命令行工具**：克隆源码构建（需 MoonBit 工具链，安装方式见 [moonbitlang.com](https://www.moonbitlang.com/download/)，步骤见下文[构建](#构建)）：
+
+```bash
+git clone https://github.com/paipai-Studio/moonVSR.git
+cd moonVSR
+moon build --target native --release
+```
+
+**系统依赖**：
+
+| 依赖 | 用途 | 缺失时的影响 |
+| --- | --- | --- |
+| ffmpeg / ffprobe | 视频容器解码、编码与音轨透传（`apt install ffmpeg`） | 仅视频路径不可用；单帧 / 帧序列 / raw / SDK 路径不需要 |
+| CUDA toolkit (nvcc) | 编译 CUDA 后端（`cuda/build.sh`） | 自动回退 WebGPU → CPU（FR-24 回退链） |
+| Node.js 20 | `moon update` 拉取 wgpu_mbt 预构建产物 | 依赖获取失败 |
+
+构建完成后验证安装：
+
+```bash
+./moonbit-vsr probe      # 打印 CUDA / WebGPU / CPU 设备状态与回退链
+```
+
 ## 构建
 
 ```bash
