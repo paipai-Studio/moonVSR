@@ -86,8 +86,11 @@ LOG="$WORK/a02.txt"
 if "$BIN" upscale --in-dir "$SEQ/in" --out "$WORK/aud.mp4" --engine cuda \
       --audio "$WORK/sync.aac" --quiet > "$LOG" 2>&1; then
   T="$(stream_types "$WORK/aud.mp4")"
+  # 流顺序无语义契约（map 出现顺序决定容器 track 顺序，跨 ffmpeg 版本可能
+  # 不同）——排序后比较，同时保留"恰好一条 video + 一条 audio"的强度。
+  T_SORTED="$(echo "$T" | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ')"
   AAC="$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 "$WORK/aud.mp4" 2>/dev/null)"
-  if [ "$T" = "video audio " ] && [ "$AAC" = "aac" ]; then
+  if [ "$T_SORTED" = "audio video " ] && [ "$AAC" = "aac" ]; then
     report_pass A02 "audio track muxed as aac" "PASS (video + aac)"
   else
     report_fail A02 "audio track muxed as aac" "FAIL (streams: $T, audio codec: $AAC)"
@@ -130,7 +133,8 @@ LOG="$WORK/a05.txt"
 if "$BIN" upscale --in-dir "$SEQ/in" --out "$WORK/aud.mkv" --engine cuda \
       --audio "$WORK/sync.aac" --quiet > "$LOG" 2>&1; then
   T="$(stream_types "$WORK/aud.mkv")"
-  if [ "$T" = "video audio " ]; then
+  T_SORTED="$(echo "$T" | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ')"
+  if [ "$T_SORTED" = "audio video " ]; then
     report_pass A05 "mkv container with audio" "PASS (video + aac)"
   else
     report_fail A05 "mkv container with audio" "FAIL (streams: $T)"

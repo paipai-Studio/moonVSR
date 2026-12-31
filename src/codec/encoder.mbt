@@ -454,9 +454,13 @@ pub fn FfmpegEncoder::start(
   }
   // FR-32: optional audio mux-in as a second input, re-encoded to AAC (the
   // most widely supported audio codec); -shortest clips both streams to the
-  // shorter duration so audio and video start and end in sync.
+  // shorter duration so audio and video start and end in sync. The audio
+  // stream must be mapped EXPLICITLY (-map 1:a?): the video stream already
+  // has an explicit -map 0:v:0, and any explicit map disables ffmpeg's
+  // default stream selection — without -map 1:a? the muxed-in audio track
+  // is silently dropped (regression caught by FR-32 in CI).
   let audio_input = if audio != "" {
-    " -i " + shell_quote(audio) + " -c:a aac -shortest"
+    " -i " + shell_quote(audio) + " -map 1:a? -c:a aac -shortest"
   } else {
     ""
   }
